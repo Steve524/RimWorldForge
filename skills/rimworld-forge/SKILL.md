@@ -11,18 +11,18 @@ Use RimWorldForge as the execution and evidence layer. Do not answer a concrete 
 
 ## Default sequence
 
-1. `rw_doctor`.
-2. Ensure a Def index exists for the current game/DLC set.
-3. Search several close vanilla/DLC examples with `rw_def_search`.
-4. Inspect exact XML with `rw_def_inspect` before using unfamiliar parents/fields.
+1. `rw_doctor` (also checks Def index freshness and Forge version).
+2. Ensure a Def index exists (`rw_index` if missing or stale).
+3. Search vanilla/DLC/mod examples with `rw_def_search` (supports `|` OR queries, `def_type`, `source_pack`, and class/worker names like `MapPortal`).
+4. Inspect exact XML with `rw_def_inspect` (supports `def_names` batching up to 25, `def_type` disambiguation, and `max_xml_chars`).
 5. Choose the least-powerful surface that works: Defs, PatchOperations, established framework, C#, then Harmony.
-6. Create/reuse a Forge workspace.
+6. Create/reuse a Forge workspace (or validate an existing mod folder in place, read-only).
 7. Write a JSON plan under `plans/` and run `rw_plan_validate`.
 8. `rw_generate`.
-9. `rw_validate` using the real Def index.
+9. `rw_validate` using the Def index (auto-uses the default index when present).
 10. Resolve errors and meaningful warnings before `rw_build`.
 11. If code is required, use the CLI C# scaffold/build commands and distinguish compiler evidence from runtime evidence.
-12. After the user tests the mod in RimWorld, use `rw_log_analyze` on Player.log and repair relevant failures. 1.7 also writes `Logs/Player.log` and `harmony.log.txt`; Forge reads both and de-mangles Harmony wrapper frames.
+12. After the user (or GABS) tests the mod in RimWorld, run `rw_log_analyze` (`log` optional; supports `phase`, `kind`, `query`, `since` marker text, and `context: 1` for surrounding lines) and repair relevant failures. 1.7 writes `Logs/Player.log` and `harmony.log.txt`; Forge reads both and de-mangles Harmony wrapper frames.
 
 ## 1.6 vs 1.7
 

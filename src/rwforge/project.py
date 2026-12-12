@@ -7,13 +7,6 @@ from .util import PACKAGE_ID_RE, ensure_dir, safe_slug, write_json
 from .versions import SUPPORTED_VERSIONS
 
 
-def _indent(tree: ET.ElementTree) -> None:
-    try:
-        ET.indent(tree, space="  ")
-    except AttributeError:
-        pass
-
-
 def write_about(path: Path, name: str, package_id: str, author: str, description: str, versions: list[str]) -> None:
     root = ET.Element("ModMetaData")
     ET.SubElement(root, "name").text = name
@@ -24,7 +17,7 @@ def write_about(path: Path, name: str, package_id: str, author: str, description
         ET.SubElement(supported, "li").text = version
     ET.SubElement(root, "description").text = description
     tree = ET.ElementTree(root)
-    _indent(tree)
+    ET.indent(tree, space="  ")
     ensure_dir(path.parent)
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
