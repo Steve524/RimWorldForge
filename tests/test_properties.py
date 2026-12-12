@@ -1,0 +1,561 @@
+"""Deterministic property-based and invariant tests for RimWorldForge.
+
+Uses stdlib `random.Random` with fixed seeds so CI runs offline with zero
+extra dependencies while testing hundreds of generated inputs per property.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import random
+import re
+import string
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+MCP = ROOT / "mcp_server"
+for p in (str(SRC), str(MCP)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+os.environ.setdefault("RIMWORLD_FORGE_OFFLINE", "1")
+
+import server as mcp_server  # noqa: E402
+from rwforge.builder import stage_project  # noqa: E402
+from rwforge.generator import validate_plan  # noqa: E402
+from rwforge.indexer import build_index, inspect_def, search_index  # noqa: E402
+from rwforge.logs import analyze_log, demangle_methods, redact_text, storm_signature  # noqa: E402
+from rwforge.project import new_project  # noqa: E402
+from rwforge.util import safe_slug  # noqa: E402
+from rwforge.validator import validate_workspace  # noqa: E402
+from rwforge.versions import (  # noqa: E402
+    _entry_active,
+    default_version_dir,
+    normalize_version,
+    version_tuple,
+)
+
+
+def _rand_ident(rng: random.Random, min_len: int = 3, max_len: int = 12) -> str:
+    first = rng.choice(string.ascii_letters + "_")
+    rest = "".join(rng.choices(string.ascii_letters + string.digits + "_", k=rng.randint(min_len - 1, max_len - 1)))
+    return first + rest
+
+
+class PropertyAndInvariantTests(unittest.TestCase):
+    def test_prop_normalize_version_and_tuple_monotonic(self):
+        rng = random.Random(101)
+        for _ in range(200):
+            maj = rng.randint(0, 99)
+            mn = rng.randint(0, 99)
+            suffix = rng.choice(["", f".{rng.randint(0, 9999)}", f".{rng.randint(0, 9999)} rev{rng.randint(1, 999)}", " beta"])
+            lead = " " * rng.randint(0, 3)
+            raw = f"{lead}{maj}.{mn}{suffix}"
+            norm = normalize_version(raw)
+            self.assertEqual(norm, f"{maj}.{mn}")
+            self.assertEqual(version_tuple(raw), (maj, mn))
+        for bad in ("", None, "abc", "v1.6", ".1", "1", "   "):
+            self.assertIsNone(normalize_version(bad))
+            self.assertEqual(version_tuple(bad), (0, 0))
+
+    def test_prop_safe_slug_always_valid_and_nonempty(self):
+        rng = random.Random(102)
+        alphabet = string.ascii_letters + string.digits + " ._-/\\:*?\"<>|!@#$%^&*()[]{}~`\t\n\u00e9\u4e2d"
+        valid_re = re.compile(r"^[A-Za-z0-9._-]+$")
+        for _ in range(300):
+            raw = "".join(rng.choices(alphabet, k=rng.randint(0, 40)))
+            slug = safe_slug(raw)
+            self.assertTrue(slug, f"empty slug for {raw!r}")
+            self.assertRegex(slug, valid_re)
+            self.assertNotIn(slug[0], "-._")
+            self.assertNotIn(slug[-1], "-._")
+
+    def test_prop_loadfolders_entry_active_boolean_laws(self):
+        rng = random.Random(103)
+        universe = [f"mod.{i}" for i in range(10)]
+        for _ in range(300):
+            active = {m for m in universe if rng.random() < 0.4}
+            req_any = rng.sample(universe, k=rng.randint(0, 3))
+            req_all = rng.sample(universe, k=rng.randint(0, 3))
+            forb = rng.sample(universe, k=rng.randint(0, 2))
+            attrib: dict[str, str] = {}
+            if req_any:
+                attrib["IfModActive"] = ", ".join(m.upper() if rng.random() < 0.5 else m for m in req_any)
+            if req_all:
+                attrib["IfModActiveAll"] = ",".join(req_all)
+            if forb:
+                attrib["IfModNotActive"] = ",".join(forb)
+            elem = ET.Element("li", attrib)
+
+            expected = (
+                (not req_any or any(m in active for m in req_any))
+                and (not req_all or all(m in active for m in req_all))
+                and not any(m in active for m in forb)
+            )
+            got_active, got_resolved = _entry_active(elem, active)
+            self.assertTrue(got_resolved)
+            self.assertEqual(got_active, expected)
+
+            # None ModsConfig -> conditional entries are included with resolved=False
+            none_active, none_resolved = _entry_active(elem, None)
+            self.assertTrue(none_active)
+            self.assertEqual(none_resolved, not bool(req_any or req_all or forb))
+
+    def test_prop_default_version_dir_never_exceeds_active(self):
+        rng = random.Random(104)
+        with tempfile.TemporaryDirectory() as td:
+            for trial in range(40):
+                mod_dir = Path(td) / f"mod_{trial}"
+                mod_dir.mkdir()
+                versions = sorted({(rng.randint(1, 2), rng.randint(0, 9)) for _ in range(rng.randint(1, 5))})
+                for maj, mn in versions:
+                    (mod_dir / f"{maj}.{mn}").mkdir()
+                target = (rng.randint(1, 2), rng.randint(0, 9))
+                chosen = default_version_dir(mod_dir, f"{target[0]}.{target[1]}")
+                eligible = [v for v in versions if v <= target]
+                if not eligible:
+                    self.assertIsNone(chosen)
+                else:
+                    self.assertIsNotNone(chosen)
+                    self.assertEqual(version_tuple(chosen.name), max(eligible))
+
+    def test_prop_redact_text_removes_all_pii_classes(self):
+        rng = random.Random(105)
+        for _ in range(100):
+            user = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 10)))
+            steam = "".join(rng.choices(string.digits, k=17))
+            ip = ".".join(str(rng.randint(1, 254)) for _ in range(4))
+            email = f"{user}@example.org"
+            win_path = f"C:\\Users\\{user}\\AppData\\Local\\RimWorld"
+            nix_path = f"/home/{user}/.config/RimWorld"
+            line = f"err at {win_path} and {nix_path} id={steam} ip={ip} mail={email}"
+            out = redact_text(line)
+            self.assertNotIn(f"\\Users\\{user}", out)
+            self.assertNotIn(f"/home/{user}", out)
+            self.assertNotIn(steam, out)
+            self.assertNotIn(ip, out)
+            self.assertNotIn(email, out)
+
+    def test_prop_plan_validation_rejects_case_insensitive_duplicate_defnames(self):
+        rng = random.Random(106)
+        for _ in range(80):
+            n = rng.randint(2, 8)
+            names = [_rand_ident(rng) for _ in range(n - 1)]
+            dup_src = rng.choice(names)
+            dup = "".join(c.upper() if rng.random() < 0.5 else c.lower() for c in dup_src)
+            names.append(dup)
+            rng.shuffle(names)
+            plan = {
+                "schema": 1,
+                "mod": {"name": "PropMod", "packageId": "prop.mod", "supportedVersions": ["1.6"]},
+                "defs": [{"type": rng.choice(["ThingDef", "PawnKindDef", "HediffDef"]), "fields": {"defName": nm}} for nm in names],
+            }
+            verdict = validate_plan(plan)
+            self.assertFalse(verdict["ok"])
+            self.assertTrue(any("duplicate" in e for e in verdict["errors"]))
+
+    def test_prop_storm_signature_stable_across_numbers_and_patch_ids(self):
+        rng = random.Random(107)
+        for _ in range(100):
+            p1, p2 = rng.randint(1, 99), rng.randint(1, 99)
+            h1, h2 = f"{rng.randint(0, 0xFFFFF):X}", f"{rng.randint(0, 0xFFFFF):X}"
+            n1, n2 = rng.randint(1, 99999), rng.randint(1, 99999)
+            a = f"[Ref {h1}] (wrapper dynamic-method) MonoMod:Verse.Thing.Tick_Patch{p1} failed at 0x{h1} step {n1}"
+            b = f"[Ref {h2}] (wrapper dynamic-method) MonoMod:Verse.Thing.Tick_Patch{p2} failed at 0x{h2} step {n2}"
+            self.assertEqual(storm_signature(a), storm_signature(b))
+            self.assertEqual(demangle_methods(a), ["Verse.Thing.Tick"])
+
+    def test_prop_stage_never_writes_without_approve(self):
+        with tempfile.TemporaryDirectory() as td:
+            game = Path(td) / "RimWorld"
+            (game / "Mods").mkdir(parents=True)
+            ws = Path(td) / "Ws"
+            new_project("NoWrite", "test.nowrite", workspace=ws)
+            res = stage_project(ws, game, approve=False)
+            self.assertFalse(res["ok"])
+            self.assertTrue(res.get("refused"))
+            self.assertEqual(list((game / "Mods").iterdir()), [])
+
+    def test_invariant_honest_evidence_never_overclaims(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "Ws"
+            new_project("Honest", "test.honest", workspace=ws)
+            val = validate_workspace(ws, vanilla_index=None)
+            ev = val["evidence"]
+            self.assertFalse(ev["references_valid"])
+            self.assertFalse(ev["load_tested"])
+            self.assertFalse(ev["runtime_tested"])
+            self.assertFalse(ev["visual_tested"])
+
+    def test_invariant_mcp_jsonrpc_contract_and_all_tools_wired(self):
+        # Notifications return None
+        self.assertIsNone(mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        # Initialize & ping
+        for method in ("initialize", "ping", "tools/list"):
+            resp = mcp_server.handle({"jsonrpc": "2.0", "id": method, "method": method, "params": {}})
+            self.assertEqual(resp["jsonrpc"], "2.0")
+            self.assertEqual(resp["id"], method)
+            self.assertIn("result", resp)
+            self.assertNotIn("error", resp)
+        # Unknown method returns JSON-RPC -32601
+        unk = mcp_server.handle({"jsonrpc": "2.0", "id": 99, "method": "nope/method", "params": {}})
+        self.assertEqual(unk["error"]["code"], -32601)
+        # Unknown tool returns isError=True with valid JSON
+        bad = mcp_server.handle({"jsonrpc": "2.0", "id": 100, "method": "tools/call", "params": {"name": "rw_nope", "arguments": {}}})
+        self.assertTrue(bad["result"]["isError"])
+        payload = json.loads(bad["result"]["content"][0]["text"])
+        self.assertFalse(payload["ok"])
+        # Every declared tool in TOOLS has valid schema and is recognized (not KeyError)
+        tools_list = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})["result"]["tools"]
+        self.assertEqual(len(tools_list), 12)
+        for tool in tools_list:
+            self.assertIn("name", tool)
+            self.assertIn("description", tool)
+            self.assertIn("inputSchema", tool)
+            self.assertEqual(tool["inputSchema"]["type"], "object")
+            self.assertFalse(tool["inputSchema"].get("additionalProperties", True))
+        # Unknown argument is rejected with a clear message naming valid arguments
+        extra = mcp_server.handle({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {"name": "rw_log_analyze", "arguments": {"workspace": "/tmp/x"}},
+        })
+        self.assertTrue(extra["result"]["isError"])
+        err_payload = json.loads(extra["result"]["content"][0]["text"])
+        self.assertIn("Unknown argument", err_payload["error"])
+        self.assertIn("Valid arguments", err_payload["error"])
+        # Strict type & bounds validation rejects dangerous coercions and >25 batches
+        for bad_call in (
+            {"name": "rw_assets_generate", "arguments": {"workspace": "/tmp/x", "force": "false"}},
+            {"name": "rw_def_inspect", "arguments": {"def_names": "Monkey"}},
+            {"name": "rw_def_inspect", "arguments": {"def_names": [f"D{i}" for i in range(26)]}},
+            {"name": "rw_def_inspect", "arguments": {"def_name": "A", "def_names": ["B"]}},
+            {"name": "rw_def_search", "arguments": {"query": "x", "limit": True}},
+            {"name": "rw_def_search", "arguments": {"query": "x", "limit": 999}},
+        ):
+            r = mcp_server.handle({"jsonrpc": "2.0", "id": 102, "method": "tools/call", "params": bad_call})
+            self.assertTrue(r["result"]["isError"], bad_call)
+
+    def test_bugfix_duplicate_defname_scoped_by_type_and_syntax_valid_honest(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "Ws"
+            new_project("Animal Mod", "test.animals", workspace=ws)
+            # Same defName on ThingDef + PawnKindDef is legal in RimWorld
+            (ws / "source" / "Defs" / "Animals.xml").write_text(
+                "<Defs>"
+                "<ThingDef><defName>MIA_Splitjaw</defName><label>splitjaw</label></ThingDef>"
+                "<PawnKindDef><defName>MIA_Splitjaw</defName><label>splitjaw</label></PawnKindDef>"
+                "</Defs>",
+                encoding="utf-8",
+            )
+            ok_res = validate_workspace(ws)
+            self.assertTrue(ok_res["ok"], ok_res)
+            self.assertTrue(ok_res["evidence"]["syntax_valid"])
+
+            # Same (def_type, defName) IS a duplicate error, but XML syntax is still valid
+            (ws / "source" / "Defs" / "Dup.xml").write_text(
+                "<Defs><ThingDef><defName>MIA_Splitjaw</defName></ThingDef></Defs>",
+                encoding="utf-8",
+            )
+            dup_res = validate_workspace(ws)
+            self.assertFalse(dup_res["ok"])
+            self.assertTrue(any(e["code"] == "def.duplicate" for e in dup_res["errors"]))
+            self.assertTrue(dup_res["evidence"]["syntax_valid"])
+
+    def test_bugfix_abstract_name_parent_and_ambiguous_inspect_and_class_search(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            defs = root / "Data" / "Core" / "Defs"
+            defs.mkdir(parents=True)
+            (defs / "Sample.xml").write_text(
+                "<Defs>"
+                '<ThingDef Name="BigBirdThingBase" Abstract="True"><thingClass>MapPortal</thingClass></ThingDef>'
+                '<ThingDef ParentName="BigBirdThingBase"><defName>Monkey</defName><label>monkey</label></ThingDef>'
+                "<BodyDef><defName>Monkey</defName><label>monkey body</label></BodyDef>"
+                "</Defs>",
+                encoding="utf-8",
+            )
+            idx = Path(td) / "index.json"
+            build_index(root, include_mods=[], output=idx)
+
+            # Class search finds MapPortal, and substring search finds abstract Name= ("BigBird")
+            hits = search_index("MapPortal", index_path=idx, compact=True)
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(hits[0]["xml_name"], "BigBirdThingBase")
+            abs_sub = search_index("BigBird", index_path=idx, compact=True)
+            self.assertEqual(len(abs_sub), 1)
+            self.assertEqual(abs_sub[0]["xml_name"], "BigBirdThingBase")
+
+            # Abstract parent without defName is resolvable in parent_chain and directly
+            rec = inspect_def("Monkey", index_path=idx, def_type="ThingDef", compact=True)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["def_type"], "ThingDef")
+            self.assertTrue(rec["parent_chain"][0]["found"])
+            self.assertEqual(rec["parent_chain"][0]["name"], "BigBirdThingBase")
+            abstract_rec = inspect_def("BigBirdThingBase", index_path=idx, compact=True)
+            self.assertIsNotNone(abstract_rec)
+            self.assertIn("MapPortal", abstract_rec["xml"])
+
+            # Ambiguous inspect without def_type lists other_matches
+            amb = inspect_def("Monkey", index_path=idx, compact=True)
+            self.assertIn("other_matches", amb)
+            self.assertEqual(amb["other_matches"][0]["def_type"], "BodyDef")
+
+            # MCP batch inspect + max_xml_chars truncation
+            batch_resp = mcp_server.handle({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "rw_def_inspect",
+                    "arguments": {"def_names": ["Monkey", "BigBirdThingBase"], "index": str(idx), "max_xml_chars": 30},
+                },
+            })
+            batch_data = json.loads(batch_resp["result"]["content"][0]["text"])
+            self.assertTrue(batch_data["ok"])
+            self.assertTrue(batch_data["defs"]["Monkey"]["xml_truncated"])
+
+    def test_bugfix_folder_textures_vanilla_tex_dlc_stats_patch_targets_and_readonly_mod(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            core = root / "Data" / "Core" / "Defs"
+            anom = root / "Data" / "Anomaly" / "Defs"
+            core.mkdir(parents=True)
+            anom.mkdir(parents=True)
+            (root / "Version.txt").write_text("1.6.4850\n", encoding="utf-8")
+            (core / "Core.xml").write_text(
+                "<Defs>"
+                "<ThingDef><defName>CaveExit</defName><graphicData><texPath>Things/Building/CaveExit</texPath></graphicData></ThingDef>"
+                "</Defs>",
+                encoding="utf-8",
+            )
+            (anom / "Stats.xml").write_text(
+                "<Defs><StatDef><defName>ActivitySuppressionRate</defName></StatDef></Defs>",
+                encoding="utf-8",
+            )
+            idx = Path(td) / "index.json"
+            build_index(root, include_mods=[], output=idx)
+
+            # Live mod folder (no workspace/source!) validated read-only in place
+            mod = Path(td) / "LiveMod"
+            (mod / "About").mkdir(parents=True)
+            (mod / "About" / "About.xml").write_text(
+                "<ModMetaData><name>Live</name><author>A</author><packageId>a.live</packageId>"
+                "<supportedVersions><li>1.6</li></supportedVersions><description>x</description></ModMetaData>",
+                encoding="utf-8",
+            )
+            (mod / "About" / "Preview.png").write_bytes(b"PNG")
+            (mod / "Textures" / "Live" / "Flowers").mkdir(parents=True)
+            (mod / "Textures" / "Live" / "Flowers" / "FlowerA.png").write_bytes(b"PNG")
+            (mod / "Defs").mkdir()
+            (mod / "Defs" / "Items.xml").write_text(
+                "<Defs>"
+                "<ThingDef><defName>Live_Flower</defName>"
+                "<graphicData><texPath>Live/Flowers</texPath></graphicData>"
+                "<statBases><ActivitySuppressionRate>0.5</ActivitySuppressionRate></statBases>"
+                "</ThingDef>"
+                "<ThingDef><defName>Live_Cave</defName>"
+                "<graphicData><texPath>Things/Building/CaveExit</texPath></graphicData>"
+                "</ThingDef>"
+                "</Defs>",
+                encoding="utf-8",
+            )
+            (mod / "Patches").mkdir()
+            (mod / "Patches" / "P.xml").write_text(
+                '<Patch><Operation Class="PatchOperationAdd"><xpath>Defs/ThingDef[defName="NoSuchDef_XYZ"]</xpath></Operation></Patch>',
+                encoding="utf-8",
+            )
+
+            before_files = sorted(p.relative_to(mod).as_posix() for p in mod.rglob("*"))
+            res = validate_workspace(mod, vanilla_index=idx)
+            after_files = sorted(p.relative_to(mod).as_posix() for p in mod.rglob("*"))
+            self.assertEqual(before_files, after_files)  # strictly read-only!
+            self.assertEqual(res["mode"], "mod_folder_readonly")
+            self.assertTrue(res["ok"], res)
+            codes = {w["code"] for w in res["warnings"]}
+            self.assertNotIn("texture.missing", codes)  # folder texture + vanilla texPath both recognized!
+            self.assertIn("reference.dlc_unguarded", codes)
+            self.assertIn("patch.target_missing", codes)
+
+    def test_bugfix_log_context_since_and_query_filters(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "Player.log"
+            log.write_text(
+                "line1\nNullReferenceException: old_run\nline3\n--- NEW LAUNCH ---\n"
+                "ctx_a\nctx_b\nNullReferenceException: ModAlpha boom\nctx_c\nctx_d\n",
+                encoding="utf-8",
+            )
+            res = analyze_log(log, context=2, since="--- NEW LAUNCH ---", query="ModAlpha")
+            self.assertEqual(len(res["hits"]), 1)
+            self.assertEqual(res["hits"][0]["line"], 7)
+            self.assertEqual(len(res["hits"][0]["context"]), 5)  # 2 before + hit + 2 after
+
+    def test_invariant_index_cache_invalidates_on_file_update(self):
+        with tempfile.TemporaryDirectory() as td:
+            idx = Path(td) / "idx.json"
+            payload1 = {
+                "schema": 2,
+                "record_count": 1,
+                "records": [{"def_type": "ThingDef", "def_name": "Alpha_One", "source_pack": "Core", "source_file": "a.xml", "xml_tag_count": 2}],
+            }
+            idx.write_text(json.dumps(payload1), encoding="utf-8")
+            self.assertIsNotNone(inspect_def("Alpha_One", idx, include_xml=False))
+            self.assertIsNone(inspect_def("Beta_Two", idx, include_xml=False))
+
+            # Directly mutate index file on disk (not via build_index) to test stat invalidation.
+            payload2 = {
+                "schema": 2,
+                "record_count": 2,
+                "records": payload1["records"] + [{"def_type": "ThingDef", "def_name": "Beta_Two", "source_pack": "Core", "source_file": "b.xml", "xml_tag_count": 2}],
+            }
+            idx.write_text(json.dumps(payload2), encoding="utf-8")
+            self.assertIsNotNone(inspect_def("Beta_Two", idx, include_xml=False))
+
+    def test_live_mod_with_source_dir_and_dual_version_and_honest_evidence(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Live C# mod with Source/ folder beside About/ must stay strictly read-only!
+            mod = Path(td) / "CSharpMod"
+            (mod / "About").mkdir(parents=True)
+            (mod / "About" / "About.xml").write_text(
+                "<ModMetaData><name>CS</name><author>A</author><packageId>a.cs</packageId>"
+                "<supportedVersions><li>1.6</li><li>1.7</li></supportedVersions><description>x</description></ModMetaData>",
+                encoding="utf-8",
+            )
+            (mod / "Source").mkdir()
+            (mod / "Source" / "Mod.cs").write_text("// csharp", encoding="utf-8")
+            for ver in ("1.6", "1.7"):
+                (mod / ver / "Defs").mkdir(parents=True)
+                (mod / ver / "Defs" / "Item.xml").write_text(
+                    "<Defs><ThingDef><defName>CS_Item</defName></ThingDef></Defs>", encoding="utf-8"
+                )
+            before = sorted(p.relative_to(mod).as_posix() for p in mod.rglob("*"))
+            res = validate_workspace(mod)
+            after = sorted(p.relative_to(mod).as_posix() for p in mod.rglob("*"))
+            self.assertEqual(before, after)  # zero files written inside live mod!
+            self.assertEqual(res["mode"], "mod_folder_readonly")
+            self.assertTrue(res["ok"], res)  # no false def.duplicate across 1.6 & 1.7!
+
+            # 2) A 1.6 or unknown-version index must NOT grant references_valid=True for 1.7 (live mod OR workspace)
+            idx16 = Path(td) / "idx16.json"
+            idx16.write_text(json.dumps({
+                "schema": 2,
+                "game_version": "1.6",
+                "record_count": 1,
+                "records": [{"def_type": "ThingDef", "def_name": "Steel", "source_pack": "Core", "source_file": "a.xml", "xml_tag_count": 2}],
+            }), encoding="utf-8")
+            res17 = validate_workspace(mod, vanilla_index=idx16, active_version="1.7")
+            self.assertTrue(res17["index"]["stale"])
+            self.assertFalse(res17["evidence"]["references_valid"])
+
+            ws17 = Path(td) / "Ws17"
+            new_project("Ws17", "a.ws17", workspace=ws17, versions=["1.7"])
+            ws17_res = validate_workspace(ws17, vanilla_index=idx16)
+            self.assertTrue(ws17_res["index"]["stale"])
+            self.assertFalse(ws17_res["evidence"]["references_valid"])
+
+            idx_unk = Path(td) / "idx_unk.json"
+            idx_unk.write_text(json.dumps({
+                "schema": 2,
+                "game_version": None,
+                "record_count": 1,
+                "records": [{"def_type": "ThingDef", "def_name": "Steel", "source_pack": "Core", "source_file": "a.xml", "xml_tag_count": 2}],
+            }), encoding="utf-8")
+            unk_res = validate_workspace(mod, vanilla_index=idx_unk, active_version="1.7")
+            self.assertTrue(unk_res["index"]["stale"])
+            self.assertFalse(unk_res["evidence"]["references_valid"])
+
+            # 3) Missing About.xml => syntax_valid is False; empty {} index => references_valid is False
+            empty_dir = Path(td) / "Empty"
+            empty_dir.mkdir()
+            empty_idx = Path(td) / "empty.json"
+            empty_idx.write_text("{}", encoding="utf-8")
+            bad = validate_workspace(empty_dir, vanilla_index=empty_idx)
+            self.assertFalse(bad["evidence"]["syntax_valid"])
+            self.assertFalse(bad["evidence"]["references_valid"])
+            self.assertEqual(list(empty_dir.iterdir()), [])  # never writes reports/ outside forge.json workspace
+
+    def test_parent_name_prefers_xml_name_and_filtered_or_search(self):
+        from rwforge.indexer import search_index_with_total
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            defs = root / "Data" / "Core" / "Defs"
+            defs.mkdir(parents=True)
+            (defs / "Mix.xml").write_text(
+                "<Defs>"
+                "<TerrainDef><defName>Wall</defName><label>wall floor</label></TerrainDef>"
+                '<ThingDef Name="Wall" Abstract="True"><label>wall base</label></ThingDef>'
+                '<ThingDef ParentName="Wall"><defName>StoneWall</defName><label>stone wall</label></ThingDef>'
+                "<ThingDef><defName>Steel</defName><label>steel</label></ThingDef>"
+                "<ThingDef><defName>SteelIngot</defName><label>steel ingot</label></ThingDef>"
+                "<TerrainDef><defName>PlasteelTile</defName><label>plasteel tile</label></TerrainDef>"
+                "<TerrainDef><defName>Sand</defName><label>sand</label></TerrainDef>"
+                "</Defs>",
+                encoding="utf-8",
+            )
+            idx = Path(td) / "idx.json"
+            build_index(root, include_mods=[], output=idx)
+
+            rec = inspect_def("StoneWall", idx, compact=True)
+            self.assertEqual(rec["parent_chain"][0]["def_type"], "ThingDef")
+            self.assertTrue(rec["parent_chain"][0]["abstract"])
+
+            # Filtered search must find PlasteelTile regardless of limit=1 vs limit=10
+            r1, t1 = search_index_with_total("steel", def_type="TerrainDef", index_path=idx, limit=1, compact=True)
+            r10, t10 = search_index_with_total("steel", def_type="TerrainDef", index_path=idx, limit=10, compact=True)
+            self.assertEqual(t1, 1)
+            self.assertEqual(t1, t10)
+            self.assertEqual(r1[0]["def_name"], "PlasteelTile")
+
+            # OR search with def_type filter must union both subqueries ("steel|sand")
+            or_hits, or_total = search_index_with_total("steel|sand", def_type="TerrainDef", index_path=idx, limit=10, compact=True)
+            self.assertEqual(or_total, 2)
+            self.assertEqual({h["def_name"] for h in or_hits}, {"PlasteelTile", "Sand"})
+
+    def test_log_bare_cr_alternating_counts_and_redacted_notes(self):
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / "Player.log"
+            # Bare \r in line 1 + alternating exceptions (25 each = 50 total, NOT 98) + email in storm & marker
+            body = ["progress 10%\rprogress 100%"]
+            for _ in range(25):
+                body.append("NullReferenceException: crash for alice@example.org")
+                body.append("InvalidCastException: cast fail")
+            log.write_bytes(("\n".join(body) + "\n").encode("utf-8"))
+            res = analyze_log(log, redact=True, since="missing alice@example.org")
+            self.assertFalse(res["since_found"])
+            self.assertEqual(res["hits"][0]["line"], 2)  # bare \r did not shift line 2 to line 3
+            self.assertEqual(res["counts"]["exception"], 50)
+            for note in res["notes"]:
+                self.assertNotIn("alice@example.org", note)
+            for storm in res["storms"]:
+                self.assertNotIn("alice@example.org", storm["text"])
+                self.assertNotIn("alice@example.org", storm["signature"])
+
+    def test_bugfix_alienrace_dll_assembly_marker(self):
+        from rwforge.mods import scan_mods
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            (root / "Data" / "Core" / "Defs").mkdir(parents=True)
+            mod = root / "Mods" / "CustomHAR"
+            (mod / "About").mkdir(parents=True)
+            (mod / "About" / "About.xml").write_text(
+                "<ModMetaData><name>Custom</name><packageId>custom.har</packageId><supportedVersions><li>1.6</li></supportedVersions></ModMetaData>",
+                encoding="utf-8",
+            )
+            (mod / "1.6" / "Assemblies").mkdir(parents=True)
+            (mod / "1.6" / "Assemblies" / "AlienRace.dll").write_bytes(b"MZ")
+            res = scan_mods(root)
+            har = next(f for f in res["frameworks"] if f["name"] == "Humanoid Alien Races")
+            self.assertTrue(har["installed"])
+
+
+if __name__ == "__main__":
+    unittest.main()

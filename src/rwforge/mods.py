@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import os
-import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Iterable, Any
+from typing import Any
 
-from .discovery import discover_game
+from .discovery import steam_roots
 
 KNOWN_FRAMEWORKS = {
     "erdelf.humanoidalienraces": "Humanoid Alien Races",
@@ -29,7 +28,7 @@ KNOWN_FRAMEWORKS = {
 ASSEMBLY_MARKERS = {
     "0Harmony.dll": "Harmony",
     "HAR.dll": "Humanoid Alien Races",
-    " AlienRace.dll": "Humanoid Alien Races",
+    "AlienRace.dll": "Humanoid Alien Races",
 }
 
 
@@ -71,53 +70,9 @@ def workshop_roots(game_root: Path | None = None) -> list[Path]:
         add(wr)
     if os.environ.get("RIMWORLD_FORGE_OFFLINE") == "1":
         return roots  # no library probing
-    for steam in _steam_libraries():
+    for steam in steam_roots():
         add(steam / "steamapps" / "workshop" / "content" / "294100")
     return roots
-
-
-def _steam_libraries() -> list[Path]:
-    """Every Steam library root advertised by libraryfolders.vdf (plus default installs)."""
-    out: list[Path] = []
-    seen: set[Path] = set()
-    candidates: list[Path] = []
-    try:
-        import winreg  # type: ignore
-
-        for hive, key in (
-            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
-        ):
-            try:
-                with winreg.OpenKey(hive, key) as h:
-                    for value_name in ("SteamPath", "InstallPath"):
-                        try:
-                            value, _ = winreg.QueryValueEx(h, value_name)
-                            candidates.append(Path(value))
-                        except OSError:
-                            pass
-            except OSError:
-                pass
-    except Exception:
-        pass
-    candidates += [Path(r"C:\Program Files (x86)\Steam"), Path.home() / ".steam" / "steam", Path.home() / ".local" / "share" / "Steam"]
-    for root in candidates:
-        root = root.expanduser()
-        if root not in seen:
-            seen.add(root)
-            out.append(root)
-        vdf = root / "steamapps" / "libraryfolders.vdf"
-        if vdf.is_file():
-            try:
-                text = vdf.read_text(encoding="utf-8", errors="ignore")
-                for match in re.finditer(r'"path"\s+"([^"]+)"', text):
-                    p = Path(match.group(1).replace("\\\\", "\\"))
-                    if p not in seen:
-                        seen.add(p)
-                        out.append(p)
-            except OSError:
-                pass
-    return out
 
 
 def mod_roots(game_root: Path) -> list[tuple[str, Path]]:
@@ -160,39 +115,28 @@ def _parse_about(path: Path, origin: str) -> dict[str, Any] | None:
 
 
 def scan_mods(game_root: Path) -> dict[str, Any]:
+    roots = mod_roots(game_root)
     found: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for origin, root in mod_roots(game_root):
+    marker_hits: dict[str, list[str]] = {}
+    for origin, root in roots:
         for child in sorted(p for p in root.iterdir() if p.is_dir()):
             about = child / "About" / "About.xml"
             if not about.is_file():
                 continue
             rec = _parse_about(about, origin)
-            if not rec:
-                continue
-            key = rec["packageId"].lower()
-            if key in seen:
-                rec["duplicatePackageId"] = True
-            seen.add(key)
-            found.append(rec)
-    frameworks = []
-    for pid, title in KNOWN_FRAMEWORKS.items():
-        matches = [m for m in found if m["packageId"].lower() == pid]
-        frameworks.append({"packageId": pid, "name": title, "installed": bool(matches), "matches": matches})
-    # assembly-marker detection catches renamed/repackaged framework installs
-    marker_hits: dict[str, list[str]] = {}
-    for origin, root in mod_roots(game_root):
-        for child in sorted(p for p in root.iterdir() if p.is_dir()):
-            if not (child / "About" / "About.xml").is_file():
-                continue
-            assemblies = child / "Assemblies"
-            for vers in (
-                (child, assemblies),
-                (child / "1.6", child / "1.6" / "Assemblies"),
-                (child / "1.7", child / "1.7" / "Assemblies"),
-                (child / "Common", child / "Common" / "Assemblies"),
+            if rec:
+                key = rec["packageId"].lower()
+                if key in seen:
+                    rec["duplicatePackageId"] = True
+                seen.add(key)
+                found.append(rec)
+            for adir in (
+                child / "Assemblies",
+                child / "1.6" / "Assemblies",
+                child / "1.7" / "Assemblies",
+                child / "Common" / "Assemblies",
             ):
-                adir = vers[1]
                 if not adir.is_dir():
                     continue
                 try:
@@ -202,6 +146,10 @@ def scan_mods(game_root: Path) -> dict[str, Any]:
                 for marker, title in ASSEMBLY_MARKERS.items():
                     if marker.lower() in names and child.name not in marker_hits.get(title, []):
                         marker_hits.setdefault(title, []).append(child.name)
+    frameworks = []
+    for pid, title in KNOWN_FRAMEWORKS.items():
+        matches = [m for m in found if m["packageId"].lower() == pid]
+        frameworks.append({"packageId": pid, "name": title, "installed": bool(matches), "matches": matches})
     for title, mods_ in marker_hits.items():
         existing = next((f for f in frameworks if f["name"] == title), None)
         if existing is None:
@@ -210,4 +158,4 @@ def scan_mods(game_root: Path) -> dict[str, Any]:
             existing["installed"] = True
             existing["detected_by"] = "assembly_marker"
             existing["mods"] = mods_
-    return {"ok": True, "mods": found, "count": len(found), "frameworks": frameworks, "roots": [{"origin": o, "path": str(p)} for o, p in mod_roots(game_root)]}
+    return {"ok": True, "mods": found, "count": len(found), "frameworks": frameworks, "roots": [{"origin": o, "path": str(p)} for o, p in roots]}

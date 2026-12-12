@@ -2,10 +2,7 @@
 
 ## RimWorld 1.6 and 1.7
 
-The validator accepts either `1.6` or `1.7` in `supportedVersions`. It checks that
-`LoadFolders.xml` version blocks point at folders that exist and that every
-declared version has a block. It does not claim that a 1.7 load succeeds just
-because the XML parses.
+The validator accepts either `1.6` or `1.7` in `supportedVersions`, and can validate either a Forge workspace (`workspace/source`) or a live mod folder in place (read-only, honoring `LoadFolders.xml` and versioned folders without writing any files into the mod folder). Duplicate `defName` checks are scoped to `(def_type, defName)` to match RimWorld's loader. It does not claim that a 1.7 load succeeds just because the XML parses.
 
 ## Static validation is intentionally not a game emulator
 
@@ -14,10 +11,10 @@ RimWorld loads XML through reflection-heavy game code, resolves cross-references
 ## Evidence states
 
 ### syntax_valid
-About/Defs/Patches parsed and structural static checks passed.
+About/Defs/Patches/LoadFolders parsed with valid root elements and no XML syntax errors. Semantic errors (such as duplicate Defs) fail `ok` without falsely marking XML syntax as invalid.
 
 ### references_valid
-Forge had a real installed-game Def index and conservative reference checks found no blocking errors. This is still not exhaustive because XML field semantics vary by Def class and framework.
+Forge had a usable, non-stale schema-2+ Def index matching the target RimWorld version (older schema-1 indexes report `false` until rebuilt) and conservative reference checks found no blocking errors. `rw_validate` auto-uses the default index when present and only writes `reports/validation.json` inside a verified Forge workspace (`forge.json`). This is still not exhaustive because XML field semantics vary by Def class and framework.
 
 ### compiled
 A configured C# project compiled and produced a DLL. Compiler success does not prove Harmony targets exist or gameplay code is correct.

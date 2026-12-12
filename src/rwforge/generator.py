@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .project import write_about
-from .util import DEF_NAME_RE, PACKAGE_ID_RE, ensure_dir, read_json, safe_slug, write_json
+from .util import DEF_NAME_RE, PACKAGE_ID_RE, ensure_dir, read_json, write_json
 from .versions import SUPPORTED_VERSIONS
 
 
@@ -100,13 +100,6 @@ def _append_value(parent: ET.Element, tag: str, value: Any) -> ET.Element:
     return elem
 
 
-def _indent(tree: ET.ElementTree) -> None:
-    try:
-        ET.indent(tree, space="  ")
-    except AttributeError:
-        pass
-
-
 def _write_defs_file(path: Path, defs: list[dict[str, Any]]) -> None:
     root = ET.Element("Defs")
     for item in defs:
@@ -115,7 +108,7 @@ def _write_defs_file(path: Path, defs: list[dict[str, Any]]) -> None:
         for tag, value in item["fields"].items():
             _append_value(node, tag, value)
     tree = ET.ElementTree(root)
-    _indent(tree)
+    ET.indent(tree, space="  ")
     ensure_dir(path.parent)
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
@@ -131,7 +124,7 @@ def _write_load_folders(path: Path, spec: dict[str, Any]) -> None:
                 attrs = {k: str(v) for k, v in entry.items() if k != "path"}
                 ET.SubElement(vnode, "li", attrs).text = str(entry.get("path", "/"))
     tree = ET.ElementTree(root)
-    _indent(tree)
+    ET.indent(tree, space="  ")
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
@@ -165,7 +158,7 @@ def apply_plan(workspace: Path, plan_path: Path) -> dict[str, Any]:
                 ET.SubElement(li, "displayName").text = str(dep.get("displayName", dep["packageId"]))
                 if dep.get("steamWorkshopUrl"):
                     ET.SubElement(li, "steamWorkshopUrl").text = str(dep["steamWorkshopUrl"])
-        _indent(about)
+        ET.indent(about, space="  ")
         about.write(source / "About" / "About.xml", encoding="utf-8", xml_declaration=True)
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in plan.get("defs", []):

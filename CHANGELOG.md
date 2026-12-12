@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased - 2026-11-25
+## Unreleased - 2026-12-12
 
-Documentation only; no code changes.
+MCP performance, token-cost reduction, and real-world RimWorld modding fixes.
 
+- **Indexer (`schema: 2`)**: stat-validated in-memory index and XML caches, inverted token + subtoken + CamelCase postings, parallel XML parsing, atomic index replacement, and compact index JSON cut `rw_def_search` (~124x), `rw_def_inspect` (~188x), and `rw_index` (~4.8x). Indexes abstract `Name=` attributes (fixing `parent_chain` for abstract bases), class/worker tags (`thingClass`, `workerClass`, `compClass`, `Class=`), Core/DLC `texPath`s, and DLC-only `StatDef`s.
+- **MCP server**: compact JSON output (`separators=(",",":")`), tighter 12-tool schemas, strict schema-driven argument validation, batch `rw_def_inspect` (`def_names` up to 25) with `def_type` disambiguation and `max_xml_chars`, `|` OR queries and `source_pack` filter on `rw_def_search`, grouped compact warnings on `rw_validate` (-98.2% wire size), optional `log` + `phase`/`kind`/`query`/`since` marker filters on `rw_log_analyze`, and `forge_version` + index staleness in `rw_doctor`.
+- **Validator**: scoped duplicate checks to `(def_type, defName)` (fixing false errors on animal ThingDef+PawnKindDef pairs), kept `syntax_valid` strictly about XML syntax, gated `references_valid` on a usable non-stale index matching the target version, recognized `Graphic_Random` texture folders and Core/DLC `texPath`s, added read-only in-place live mod folder validation (honoring `LoadFolders.xml` and never writing outside `forge.json` workspaces), added `reference.dlc_unguarded` and `patch.target_missing` warnings.
+- **Log analyzer & mods**: C-accelerated pre-filter and `Counter` cut 50k-line log analysis ~15x; honored `context`, fixed `duplicate_lines_collapsed`, `truncated`, bare `\r` line alignment, alternating-error counting, and post-redaction storm signatures/notes; fixed `"AlienRace.dll"` assembly marker leading-space bug and deduplicated Steam library discovery.
 - README rebuilt around a cover image and real terminal screenshots (`rwforge demo`, and the bundled Warden plan through validate, generate, assets-generate, validate and build). The deep reference moved to `docs/REFERENCE.md` (capability matrix, workflow, plan format, content routing, art, C#, MCP, evidence tiers, sources, roadmap) and `docs/INSTALL.md`.
 - Corrected install claims: the installer no longer mirrors MCP servers from the default Hermes profile (removed in 0.4.1), and `Uninstall.ps1` leaves the Hermes `rimworld` profile and its MCP entry in place. Documented `-DryRun`, `-NoAgentIntegration`, `-SkipTests`, `-KeepMcp`, `RIMWORLD_FORGE_OFFLINE`, `RWFORGE_DEBUG`, `stage` and `stage-rollback`.
 

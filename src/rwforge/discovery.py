@@ -4,42 +4,47 @@ import os
 import re
 import sys
 from pathlib import Path
-from typing import Iterable
 
+from . import __version__
 from .util import json_result
 from .versions import normalize_version
 
 DLC_DIRS = ("Core", "Royalty", "Ideology", "Biotech", "Anomaly", "Odyssey")
 
 
-def _steam_roots_windows() -> Iterable[Path]:
+def steam_roots() -> list[Path]:
+    """Every Steam library root advertised by registry/libraryfolders.vdf + defaults."""
+    out: list[Path] = []
     seen: set[Path] = set()
     candidates: list[Path] = []
-    try:
-        import winreg  # type: ignore
-        for hive, key in (
-            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
-        ):
-            try:
-                with winreg.OpenKey(hive, key) as h:
-                    for value_name in ("SteamPath", "InstallPath"):
-                        try:
-                            value, _ = winreg.QueryValueEx(h, value_name)
-                            candidates.append(Path(value))
-                        except OSError:
-                            pass
-            except OSError:
-                pass
-    except Exception:
-        pass
-    candidates += [Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")]
+    if os.name == "nt":
+        try:
+            import winreg  # type: ignore
+
+            for hive, key in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, key) as h:
+                        for value_name in ("SteamPath", "InstallPath"):
+                            try:
+                                value, _ = winreg.QueryValueEx(h, value_name)
+                                candidates.append(Path(value))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        except Exception:
+            pass
+        candidates += [Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam")]
+    else:
+        candidates += [Path.home() / ".steam" / "steam", Path.home() / ".local" / "share" / "Steam"]
     for root in candidates:
         root = root.expanduser()
-        if root in seen:
-            continue
-        seen.add(root)
-        yield root
+        if root not in seen:
+            seen.add(root)
+            out.append(root)
         vdf = root / "steamapps" / "libraryfolders.vdf"
         if vdf.is_file():
             try:
@@ -48,9 +53,10 @@ def _steam_roots_windows() -> Iterable[Path]:
                     p = Path(match.group(1).replace("\\\\", "\\"))
                     if p not in seen:
                         seen.add(p)
-                        yield p
+                        out.append(p)
             except OSError:
                 pass
+    return out
 
 
 def candidate_game_roots() -> list[Path]:
@@ -59,7 +65,7 @@ def candidate_game_roots() -> list[Path]:
     if env:
         out.append(Path(env).expanduser())
     if os.name == "nt":
-        for steam in _steam_roots_windows():
+        for steam in steam_roots():
             out.append(steam / "steamapps" / "common" / "RimWorld")
     elif sys.platform == "darwin":
         out += [
@@ -188,9 +194,11 @@ def harmony_log_path(player_log: Path | None = None) -> Path:
 
 
 def doctor(explicit: str | None = None) -> dict:
+    from .indexer import index_status
+
     root = discover_game(explicit)
     if not root:
-        return json_result(False, game_found=False, candidates=[str(p) for p in candidate_game_roots()])
+        return json_result(False, forge_version=__version__, game_found=False, candidates=[str(p) for p in candidate_game_roots()])
     data = root / "Data"
     packs = {name: (data / name).is_dir() for name in DLC_DIRS}
     managed = managed_dir(root)
@@ -199,8 +207,10 @@ def doctor(explicit: str | None = None) -> dict:
     chosen = player_log_path()
     harmony = harmony_log_path(chosen)
     exe_candidates = sorted(p.name for p in root.glob("*.exe")) if root.is_dir() else []
+    idx = index_status(root)
     return json_result(
         True,
+        forge_version=__version__,
         game_found=True,
         root=str(root),
         version=game_version(root),
@@ -216,4 +226,5 @@ def doctor(explicit: str | None = None) -> dict:
         harmony_log=str(harmony),
         harmony_log_exists=harmony.is_file(),
         exe_candidates=exe_candidates,
+        index=idx,
     )
