@@ -1,0 +1,519 @@
+// Blood twin of `_read_defs` in src/rwforge/indexer.py: Def XML files in, index records out.
+//
+// It never reports an XML error. A file that is broken, or that uses anything this parser does not
+// model exactly (DOCTYPE, namespaces, another encoding, ...), fails here and is handed back, and
+// Python's full XML parser decides. So every check may be stricter than XML, never looser.
+
+@derive(std.Json)
+pub struct WorkItem {
+    pub path: str
+    pub pack: str
+}
+
+@derive(std.Json)
+pub struct ParseRequest {
+    pub work: Vec<WorkItem>
+}
+
+priv fn x_is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn x_is_name_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn x_is_name_char(b: u8) -> bool {
+    x_is_name_start(b) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+priv fn is_dlc_pack(pack: str) -> bool {
+    pack == "Core" || pack == "Royalty" || pack == "Ideology" || pack == "Biotech" || pack == "Anomaly" || pack == "Odyssey"
+}
+
+priv fn is_class_tag(tag: [u8]) -> bool {
+    tag == b"thingClass"
+        || tag == b"workerClass"
+        || tag == b"driverClass"
+        || tag == b"compClass"
+        || tag == b"hediffClass"
+        || tag == b"verbClass"
+        || tag == b"jobClass"
+        || tag == b"defClass"
+        || tag == b"aiClass"
+        || tag == b"class"
+}
+
+priv fn x_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+// `raw[at]` is '&'. Appends what the reference stands for and returns the position after ';'.
+priv fn push_entity(mut out: std.bytes.Bytes, raw: [u8], at: u64) -> u64 fails { std.Malformed } {
+    let s = at + 1
+    let e = s
+    while e < raw.len() && raw[e] != 59 && e - s < 9 { e += 1 }
+    if e >= raw.len() || raw[e] != 59 || e == s { fail std.Malformed { at: at } }
+    let name = raw[s..e]
+    if name == b"amp" { out.push_byte(38) }
+    else if name == b"lt" { out.push_byte(60) }
+    else if name == b"gt" { out.push_byte(62) }
+    else if name == b"quot" { out.push_byte(34) }
+    else if name == b"apos" { out.push_byte(39) }
+    else if name[0] == 35 {
+        let hex = name.len() > 1 && name[1] == 120
+        let i: u64 = if hex { 2 } else { 1 }
+        if i >= name.len() { fail std.Malformed { at: at } }
+        let base: u32 = if hex { 16 } else { 10 }
+        let cp: u32 = 0
+        while i < name.len() {
+            let c = name[i]
+            let d: u32 = if c >= 48 && c <= 57 { (c - 48).to_u32() }
+                else if hex && c >= 65 && c <= 70 { (c - 55).to_u32() }
+                else if hex && c >= 97 && c <= 102 { (c - 87).to_u32() }
+                else { 99 }
+            if d == 99 { fail std.Malformed { at: at } }
+            cp = cp * base + d
+            i += 1
+        }
+        let legal = cp == 9 || cp == 10 || cp == 13 || (cp >= 32 && cp < 55296) || (cp > 57343 && cp < 65534) || (cp > 65535 && cp <= 1114111)
+        if !legal { fail std.Malformed { at: at } }
+        x_push_utf8(mut out, cp)
+    } else {
+        fail std.Malformed { at: at }
+    }
+    e + 1
+}
+
+// Decoded character data. Attributes also turn raw line breaks and tabs into spaces.
+priv fn push_text(mut out: std.bytes.Bytes, raw: [u8], attribute: bool) fails { std.Malformed } {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == 38 {
+            i = push_entity(mut out, raw, i)?
+            continue
+        }
+        if c == 13 {
+            out.push_byte(if attribute { 32 } else { 10 })
+            i += if i + 1 < n && raw[i + 1] == 10 { 2 } else { 1 }
+            continue
+        }
+        out.push_byte(if attribute && x_is_ws(c) { 32 } else { c })
+        i += 1
+    }
+}
+
+priv fn is_py_space(b: u8) -> bool {
+    b == 32 || (b >= 9 && b <= 13) || (b >= 28 && b <= 31)
+}
+
+// Python's str.strip() also removes Unicode spaces: U+0085, U+00A0, U+1680, U+2000-200A, U+2028, U+2029, U+202F, U+205F, U+3000.
+priv fn is_wide_space(b: [u8]) -> bool {
+    if b.len() == 2 { return b[0] == 194 && (b[1] == 133 || b[1] == 160) }
+    if b.len() != 3 { return false }
+    if b[0] == 225 { return b[1] == 154 && b[2] == 128 }
+    if b[0] == 227 { return b[1] == 128 && b[2] == 128 }
+    if b[0] != 226 { return false }
+    if b[1] == 129 { return b[2] == 159 }
+    b[1] == 128 && (b[2] <= 138 || b[2] == 168 || b[2] == 169 || b[2] == 175)
+}
+
+priv fn strip(b: [u8]) -> str fails { std.Malformed } {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e {
+        if is_py_space(b[s]) { s += 1 }
+        else if e - s >= 2 && is_wide_space(b[s..(s + 2)]) { s += 2 }
+        else if e - s >= 3 && is_wide_space(b[s..(s + 3)]) { s += 3 }
+        else { break }
+    }
+    while e > s {
+        if is_py_space(b[e - 1]) { e -= 1 }
+        else if e - s >= 2 && is_wide_space(b[(e - 2)..e]) { e -= 2 }
+        else if e - s >= 3 && is_wide_space(b[(e - 3)..e]) { e -= 3 }
+        else { break }
+    }
+    std.text.from_utf8_slice(b[s..e])?
+}
+
+// Bytes XML 1.0 forbids anywhere in a document: control characters and U+FFFE / U+FFFF.
+priv fn has_illegal_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    for i in 0..n {
+        let c = raw[i]
+        if c < 32 && !x_is_ws(c) { return true }
+        if c == 239 && i + 2 < n && raw[i + 1] == 191 && raw[i + 2] >= 190 { return true }
+    }
+    false
+}
+
+priv fn at_bytes(raw: [u8], pos: u64, want: [u8]) -> bool {
+    pos + want.len() <= raw.len() && raw[pos..(pos + want.len())] == want
+}
+
+// Position after an optional <?xml version="1.0" encoding="utf-8"?>; any other declaration is refused.
+priv fn after_declaration(raw: [u8], from: u64) -> u64 fails { std.Malformed } {
+    if !at_bytes(raw, from, b"<?xml") { return from }
+    let end = from
+    while end < raw.len() && raw[end] != 62 { end += 1 }
+    if end >= raw.len() { fail std.Malformed { at: from } }
+    let decl = std.bytes.Bytes.new()
+    for i in from..(end + 1) {
+        let c = raw[i]
+        decl.push_byte(if c == 39 { 34 } else if c >= 65 && c <= 90 { c + 32 } else { c })
+    }
+    let d = decl.to_str()?
+    let known = d == "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+        || d == "<?xml version=\"1.0\" encoding=\"utf-8\" ?>"
+        || d == "<?xml version=\"1.0\"?>"
+        || d == "<?xml version=\"1.0\" ?>"
+    // Folding case and quotes must not excuse <?XML or version="1.0'.
+    let double = false
+    let single = false
+    for i in from..end {
+        if raw[i] == 34 { double = true }
+        if raw[i] == 39 { single = true }
+    }
+    if !known || (double && single) || !at_bytes(raw, from, b"<?xml version=") { fail std.Malformed { at: from } }
+    let enc = from + 20
+    if d.len() > 30 && !at_bytes(raw, enc, b"encoding=") { fail std.Malformed { at: from } }
+    end + 1
+}
+
+priv struct DefState {
+    def_type: str
+    def_name: Option<str>
+    label: Option<str>
+    parent_name: Option<str>
+    xml_name: Option<str>
+    may_require: Option<str>
+    is_abstract: bool
+    tag_count: u64
+    classes: Set<str>
+    name_seen: bool
+    label_seen: bool
+}
+
+priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn push_opt(mut out: std.bytes.Bytes, s: Option<str>) {
+    if s is .Some(v) { push_jstr(mut out, v) } else { out.push_str("null") }
+}
+
+priv fn push_sorted(mut out: std.bytes.Bytes, items: Set<str>) {
+    let sorted: Vec<str> = []
+    let view = items.items_view()
+    for i in 0..view.len() { sorted.push(view[i].clone()) }
+    sorted.sort()
+    out.push_byte(91)
+    for i in 0..sorted.len() {
+        if i > 0 { out.push_byte(44) }
+        push_jstr(mut out, sorted[i])
+    }
+    out.push_byte(93)
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, d: DefState, item: WorkItem) {
+    out.push_str("{\"def_type\":")
+    push_jstr(mut out, d.def_type)
+    out.push_str(",\"def_name\":")
+    push_opt(mut out, d.def_name)
+    out.push_str(",\"label\":")
+    push_opt(mut out, d.label)
+    out.push_str(",\"parent_name\":")
+    push_opt(mut out, d.parent_name)
+    out.push_str(",\"source_pack\":")
+    push_jstr(mut out, item.pack)
+    out.push_str(",\"source_file\":")
+    push_jstr(mut out, item.path)
+    out.push_str(",\"xml_tag_count\":")
+    out.push_u64(d.tag_count)
+    out.push_str(if d.is_abstract { ",\"abstract\":true" } else { ",\"abstract\":false" })
+    out.push_str(",\"may_require\":")
+    push_opt(mut out, d.may_require)
+    if d.xml_name is .Some(name) {
+        out.push_str(",\"xml_name\":")
+        push_jstr(mut out, name)
+    }
+    if d.classes.len() > 0 {
+        out.push_str(",\"classes\":")
+        push_sorted(mut out, d.classes)
+    }
+    out.push_byte(125)
+}
+
+// What the text of the open element is for. Only text before its first child counts, like ET's .text.
+@derive(Copy)
+priv enum Capture { Nothing, DefName, Label, TexPath, ClassTag }
+
+priv fn finish_capture(what: Capture, text: [u8], mut d: DefState, mut tex: Set<str>) fails { std.Malformed } {
+    if text.len() == 0 { return }
+    let value = strip(text)?
+    match what {
+        .Nothing => {}
+        .DefName => { d.def_name = .Some(move value) }
+        .Label => { d.label = .Some(move value) }
+        .TexPath => { if value.len() > 0 { let _ = tex.insert(move value) } }
+        .ClassTag => { if value.len() > 0 { let _ = d.classes.insert(move value) } }
+    }
+}
+
+priv fn non_empty(v: Option<str>) -> bool {
+    if v is .Some(s) { s.len() > 0 } else { false }
+}
+
+// Appends `[[record,...],[tex path,...]]` for one file.
+pub fn parse_defs_file(mut out: std.bytes.Bytes, raw: [u8], item: WorkItem) fails { std.Malformed } {
+    let n = raw.len()
+    if !std.bytes.is_valid_utf8(raw) || has_illegal_bytes(raw) { fail std.Malformed { at: 0 } }
+    let pos = after_declaration(raw, if at_bytes(raw, 0, [239, 187, 191]) { 3 } else { 0 })?
+
+    let collect_tex = is_dlc_pack(item.pack)
+    let tex: Set<str> = Set.new()
+    let records: u64 = 0
+    // Open elements, as start and end offsets of their names in `raw`.
+    let open_start: Vec<u64> = []
+    let open_end: Vec<u64> = []
+    let root_seen = false
+    let root_is_defs = false
+    let cur = new_def("")
+    let capture: Capture = .Nothing
+    let text = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+
+    out.push_str("[[")
+    while pos < n {
+        let depth = open_start.len()
+        if raw[pos] != 60 {
+            let start = pos
+            while pos < n && raw[pos] != 60 {
+                if raw[pos] == 93 && at_bytes(raw, pos, b"]]>") { fail std.Malformed { at: pos } }
+                pos += 1
+            }
+            if depth == 0 {
+                for k in start..pos {
+                    if !x_is_ws(raw[k]) { fail std.Malformed { at: k } }
+                }
+            } else if capture is .Nothing {
+                for k in start..pos {
+                    if raw[k] == 38 {
+                        scratch.clear()
+                        let _ = push_entity(mut scratch, raw[k..pos], 0)?
+                    }
+                }
+            } else {
+                push_text(mut text, raw[start..pos], false)?
+            }
+            continue
+        }
+
+        if at_bytes(raw, pos, b"<!--") {
+            let p = pos + 4
+            while p + 2 < n && !(raw[p] == 45 && raw[p + 1] == 45) { p += 1 }
+            if p + 2 >= n || raw[p + 2] != 62 { fail std.Malformed { at: pos } }
+            pos = p + 3
+            continue
+        }
+        if at_bytes(raw, pos, b"<![CDATA[") && depth > 0 {
+            let start = pos + 9
+            let p = start
+            while p + 2 < n && !(raw[p] == 93 && raw[p + 1] == 93 && raw[p + 2] == 62) { p += 1 }
+            if p + 2 >= n { fail std.Malformed { at: pos } }
+            if !(capture is .Nothing) {
+                let i = start
+                while i < p {
+                    if raw[i] == 13 {
+                        text.push_byte(10)
+                        i += if i + 1 < p && raw[i + 1] == 10 { 2 } else { 1 }
+                    } else {
+                        text.push_byte(raw[i])
+                        i += 1
+                    }
+                }
+            }
+            pos = p + 3
+            continue
+        }
+
+        if at_bytes(raw, pos, b"</") {
+            let start = pos + 2
+            let p = start
+            while p < n && x_is_name_char(raw[p]) { p += 1 }
+            if depth == 0 { fail std.Malformed { at: pos } }
+            if raw[start..p] != raw[open_start[depth - 1]..open_end[depth - 1]] { fail std.Malformed { at: pos } }
+            while p < n && x_is_ws(raw[p]) { p += 1 }
+            if p >= n || raw[p] != 62 { fail std.Malformed { at: pos } }
+            pos = p + 1
+            open_start.truncate(depth - 1)
+            open_end.truncate(depth - 1)
+            finish_capture(capture, text.view_of(), mut cur, mut tex)?
+            capture = .Nothing
+            text.clear()
+            if root_is_defs && depth == 2 {
+                if records > 0 { out.push_byte(44) }
+                push_record(mut out, cur, item)
+                records += 1
+            }
+            continue
+        }
+
+        // Start tag. Its parent's text ends here.
+        finish_capture(capture, text.view_of(), mut cur, mut tex)?
+        capture = .Nothing
+        text.clear()
+        let p = pos + 1
+        if p >= n || !x_is_name_start(raw[p]) || (depth == 0 && root_seen) { fail std.Malformed { at: pos } }
+        let name_start = p
+        while p < n && x_is_name_char(raw[p]) { p += 1 }
+        let name_end = p
+        let tag = raw[name_start..name_end]
+        let is_def = root_is_defs && depth == 1
+        if is_def { cur = new_def(std.text.from_utf8_slice(tag)?) }
+        if depth >= 1 { cur.tag_count += 1 }
+
+        let may_any: Option<str> = .None
+        let self_closing = false
+        let seen_start: Vec<u64> = []
+        let seen_end: Vec<u64> = []
+        while true {
+            let before = p
+            while p < n && x_is_ws(raw[p]) { p += 1 }
+            if p >= n { fail std.Malformed { at: pos } }
+            if raw[p] == 62 { p += 1; break }
+            if at_bytes(raw, p, b"/>") { self_closing = true; p += 2; break }
+            if p == before || !x_is_name_start(raw[p]) { fail std.Malformed { at: p } }
+            let a_start = p
+            while p < n && x_is_name_char(raw[p]) { p += 1 }
+            let a_end = p
+            let attr = raw[a_start..a_end]
+            for k in 0..seen_start.len() {
+                if raw[seen_start[k]..seen_end[k]] == attr { fail std.Malformed { at: a_start } }
+            }
+            seen_start.push(a_start)
+            seen_end.push(a_end)
+            while p < n && x_is_ws(raw[p]) { p += 1 }
+            if p >= n || raw[p] != 61 || attr == b"xmlns" { fail std.Malformed { at: a_start } }
+            p += 1
+            while p < n && x_is_ws(raw[p]) { p += 1 }
+            if p >= n || (raw[p] != 34 && raw[p] != 39) { fail std.Malformed { at: a_start } }
+            let quote = raw[p]
+            let v_start = p + 1
+            p = v_start
+            while p < n && raw[p] != quote {
+                if raw[p] == 60 { fail std.Malformed { at: p } }
+                p += 1
+            }
+            if p >= n { fail std.Malformed { at: a_start } }
+            scratch.clear()
+            push_text(mut scratch, raw[v_start..p], true)?
+            p += 1
+            if root_is_defs && attr == b"Class" && scratch.len() > 0 {
+                let _ = cur.classes.insert(strip(scratch.view_of())?)
+            }
+            if is_def {
+                let value = std.text.from_utf8_slice(scratch.view_of())?
+                if attr == b"Name" {
+                    if value.len() > 0 { cur.xml_name = .Some(strip(scratch.view_of())?) }
+                } else if attr == b"ParentName" { cur.parent_name = .Some(move value) }
+                else if attr == b"Abstract" { cur.is_abstract = value.len() == 4 && ascii_lower_str(value) == "true" }
+                else if attr == b"MayRequire" { cur.may_require = .Some(move value) }
+                else if attr == b"MayRequireAnyOf" { may_any = .Some(move value) }
+            }
+        }
+        pos = p
+        if is_def && !non_empty(cur.may_require) { cur.may_require = move may_any }
+
+        if !root_seen {
+            root_seen = true
+            root_is_defs = tag == b"Defs"
+        } else if root_is_defs && depth == 2 && tag == b"defName" {
+            if !cur.name_seen { capture = .DefName }
+            cur.name_seen = true
+        } else if root_is_defs && depth == 2 && tag == b"label" {
+            if !cur.label_seen { capture = .Label }
+            cur.label_seen = true
+        } else if root_is_defs && collect_tex && tag == b"texPath" {
+            capture = .TexPath
+        } else if root_is_defs && is_class_tag(tag) {
+            capture = .ClassTag
+        }
+        if self_closing {
+            capture = .Nothing
+            if is_def {
+                if records > 0 { out.push_byte(44) }
+                push_record(mut out, cur, item)
+                records += 1
+            }
+        } else {
+            open_start.push(name_start)
+            open_end.push(name_end)
+        }
+    }
+    if !root_seen || open_start.len() > 0 { fail std.Malformed { at: n } }
+    out.push_str("],")
+    push_sorted(mut out, tex)
+    out.push_byte(93)
+}
+
+priv fn new_def(def_type: str) -> DefState {
+    DefState {
+        def_type: def_type.clone(),
+        def_name: .None,
+        label: .None,
+        parent_name: .None,
+        xml_name: .None,
+        may_require: .None,
+        is_abstract: false,
+        tag_count: 0,
+        classes: Set.new(),
+        name_seen: false,
+        label_seen: false,
+    }
+}
+
+priv fn read_and_parse(mut out: std.bytes.Bytes, item: WorkItem) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let raw = std.sys.Fs.read(item.path)?
+    parse_defs_file(mut out, raw.view_of(), item)?
+}
+
+// One JSON entry per requested file, in order: `[records, tex paths]`, or `null` for "ask Python".
+pub fn parse_defs_native(req_bytes: [u8]) -> std.bytes.Bytes needs { std.sys.Fs, std.tasks.Tasks } fails { std.json.Bad, std.Malformed } {
+    let req = std.json.decode<ParseRequest>(std.text.from_utf8_slice(req_bytes)?)?
+    let parts = std.tasks.par_map_dynamic(req.work.view_of(), 16) { item =>
+        let part = std.bytes.Bytes.new()
+        let done: Option<()> = try read_and_parse(mut part, item)
+        if done is .None {
+            part.clear()
+            part.push_str("null")
+        }
+        part
+    }
+    let size: u64 = 2
+    for i in 0..parts.len() { size += parts[i].len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_byte(91)
+    for i in 0..parts.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_bytes(parts[i].view_of())
+    }
+    out.push_byte(93)
+    out
+}

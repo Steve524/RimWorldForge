@@ -1,0 +1,890 @@
+// Native Blood Def index loader and inverted-token search engine.
+// Exact semantic parity with src/rwforge/indexer.py (_CachedIndex + search_index_with_total).
+
+priv fn s_to_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn s_is_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn s_is_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn s_is_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn s_is_alnum(b: u8) -> bool { s_is_upper(b) || s_is_lower(b) || s_is_digit(b) }
+priv fn s_is_tok(b: u8) -> bool { s_is_alnum(b) || b == 95 }
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        out.push_byte(s_to_lower(b[i]))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+// Fast streaming JSON helpers for reading defs-index.json without building a full DOM.
+priv fn skip_ws(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let i = pos
+    while i < n && (b[i] == 32 || b[i] == 9 || b[i] == 10 || b[i] == 13) {
+        i += 1
+    }
+    i
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= 48 && c <= 57 { return (c - 48).to_u32() }
+    if c >= 65 && c <= 70 { return (c - 55).to_u32() }
+    if c >= 97 && c <= 102 { return (c - 87).to_u32() }
+    0
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 | (cp >> 12)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+// Parse JSON string starting at opening '"' (pos). Returns (decoded, next_pos) or ("", MAX).
+priv fn parse_json_str(b: [u8], pos: u64) -> (str, u64) {
+    let n = b.len()
+    if pos >= n || b[pos] != 34 {
+        return ("", std.u64.MAX)
+    }
+    let i = pos + 1
+    let start = i
+    let has_escape = false
+    while i < n && b[i] != 34 {
+        if b[i] == 92 {
+            has_escape = true
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if i >= n {
+        return ("", std.u64.MAX)
+    }
+    if !has_escape {
+        let s = std.text.from_utf8_slice(b[start..i]) catch { std.Malformed { .. } => "" }
+        return (move s, i + 1)
+    }
+    let out = std.bytes.Bytes.with_capacity(i - start)
+    let j = start
+    while j < i {
+        if b[j] == 92 && j + 1 < i {
+            let e = b[j + 1]
+            if e == 34 { out.push_byte(34); j += 2 }
+            else if e == 92 { out.push_byte(92); j += 2 }
+            else if e == 47 { out.push_byte(47); j += 2 }
+            else if e == 98 { out.push_byte(8); j += 2 }
+            else if e == 102 { out.push_byte(12); j += 2 }
+            else if e == 110 { out.push_byte(10); j += 2 }
+            else if e == 114 { out.push_byte(13); j += 2 }
+            else if e == 116 { out.push_byte(9); j += 2 }
+            else if e == 117 && j + 5 < i {
+                let cp = (hex_val(b[j + 2]) << 12) | (hex_val(b[j + 3]) << 8) | (hex_val(b[j + 4]) << 4) | hex_val(b[j + 5])
+                push_utf8_cp(mut out, cp)
+                j += 6
+            } else {
+                out.push_byte(e)
+                j += 2
+            }
+        } else {
+            out.push_byte(b[j])
+            j += 1
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    (move s, i + 1)
+}
+
+// Skip any JSON value starting at pos. Returns next_pos or MAX on error.
+priv fn skip_json_value(b: [u8], pos: u64) -> u64 {
+    let n = b.len()
+    let i = skip_ws(b, pos)
+    if i >= n { return std.u64.MAX }
+    let c = b[i]
+    if c == 34 { // string
+        i += 1
+        while i < n && b[i] != 34 {
+            if b[i] == 92 { i += 2; continue }
+            i += 1
+        }
+        return if i < n { i + 1 } else { std.u64.MAX }
+    }
+    if c == 123 || c == 91 { // '{' or '['
+        let depth: u64 = 1
+        i += 1
+        while i < n && depth > 0 {
+            let ch = b[i]
+            if ch == 34 {
+                i += 1
+                while i < n && b[i] != 34 {
+                    if b[i] == 92 { i += 2; continue }
+                    i += 1
+                }
+                if i < n { i += 1 }
+                continue
+            }
+            if ch == 123 || ch == 91 { depth += 1 }
+            else if ch == 125 || ch == 93 { depth -= 1 }
+            i += 1
+        }
+        return if depth == 0 { i } else { std.u64.MAX }
+    }
+    // number, true, false, null
+    while i < n && b[i] != 44 && b[i] != 125 && b[i] != 93 && b[i] != 32 && b[i] != 9 && b[i] != 10 && b[i] != 13 {
+        i += 1
+    }
+    i
+}
+
+pub struct NativeIndex {
+    raw_records: Vec<str>
+    dn_l: Vec<str>
+    xn_l: Vec<str>
+    lb_l: Vec<str>
+    dt_l: Vec<str>
+    sp_l: Vec<str>
+    cls_l: Vec<str>
+    sort_name: Vec<str>
+    rec_tokens: Vec<Vec<u32>>
+    token_to_id: Map<str, u32>
+    postings: Vec<Vec<u32>>
+}
+
+priv fn intern_tok(
+    tok_bytes: [u8],
+    mut token_to_id: Map<str, u32>,
+    mut postings: Vec<Vec<u32>>,
+    mut rec_toks: Vec<u32>
+) {
+    if tok_bytes.len() == 0 { return }
+    let low = std.bytes.Bytes.with_capacity(tok_bytes.len())
+    for i in 0..tok_bytes.len() {
+        low.push_byte(s_to_lower(tok_bytes[i]))
+    }
+    let s = low.to_str() catch { std.Malformed { .. } => return }
+    let tid = match token_to_id.lookup(s) {
+        .Some(id) => id
+        .None => {
+            let id = postings.len().to_u32()
+            token_to_id.insert(move s, id)
+            let empty_vec: Vec<u32> = []
+            postings.push(move empty_vec)
+            id
+        }
+    }
+    // Avoid duplicate tid in rec_toks (linear check on tiny vec, typically <= 16 items)
+    for k in 0..rec_toks.len() {
+        if rec_toks[k] == tid {
+            return
+        }
+    }
+    rec_toks.push(tid)
+}
+
+// Extract TOKEN_RE ([A-Za-z0-9_]+), SUBTOKEN_RE ([A-Za-z0-9]+), and CAMEL_RE tokens from raw text.
+priv fn tokenize_record_field(
+    raw: str,
+    mut token_to_id: Map<str, u32>,
+    mut postings: Vec<Vec<u32>>,
+    mut rec_toks: Vec<u32>
+) {
+    let b = std.bytes.of_str(raw)
+    let n = b.len()
+    if n == 0 { return }
+
+    // 1. TOKEN_RE: [A-Za-z0-9_]+
+    let i: u64 = 0
+    while i < n {
+        if s_is_tok(b[i]) {
+            let start = i
+            while i < n && s_is_tok(b[i]) { i += 1 }
+            intern_tok(b[start..i], mut token_to_id, mut postings, mut rec_toks)
+        } else {
+            i += 1
+        }
+    }
+
+    // 2. SUBTOKEN_RE: [A-Za-z0-9]+
+    let j: u64 = 0
+    while j < n {
+        if s_is_alnum(b[j]) {
+            let start = j
+            while j < n && s_is_alnum(b[j]) { j += 1 }
+            intern_tok(b[start..j], mut token_to_id, mut postings, mut rec_toks)
+        } else {
+            j += 1
+        }
+    }
+
+    // 3. CAMEL_RE: [A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+
+    let k: u64 = 0
+    while k < n {
+        let c = b[k]
+        if s_is_lower(c) {
+            let start = k
+            while k < n && s_is_lower(b[k]) { k += 1 }
+            intern_tok(b[start..k], mut token_to_id, mut postings, mut rec_toks)
+        } else if s_is_upper(c) {
+            if k + 1 < n && s_is_lower(b[k + 1]) {
+                let start = k
+                k += 2
+                while k < n && s_is_lower(b[k]) { k += 1 }
+                intern_tok(b[start..k], mut token_to_id, mut postings, mut rec_toks)
+            } else {
+                let start = k
+                let end = k
+                while end < n && s_is_upper(b[end]) { end += 1 }
+                if end < n && s_is_lower(b[end]) {
+                    if end - 1 > start {
+                        intern_tok(b[start..(end - 1)], mut token_to_id, mut postings, mut rec_toks)
+                        k = end - 1
+                    } else {
+                        k += 1
+                    }
+                } else if end >= n || s_is_digit(b[end]) || !s_is_tok(b[end]) {
+                    intern_tok(b[start..end], mut token_to_id, mut postings, mut rec_toks)
+                    k = end
+                } else {
+                    k = end
+                }
+            }
+        } else if s_is_digit(c) {
+            let start = k
+            while k < n && s_is_digit(b[k]) { k += 1 }
+            intern_tok(b[start..k], mut token_to_id, mut postings, mut rec_toks)
+        } else {
+            k += 1
+        }
+    }
+}
+
+pub fn open_index_from_path(path_bytes: [u8]) -> NativeIndex needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path_str = std.text.from_utf8_slice(path_bytes)?
+    let raw_file = std.sys.Fs.read(path_str)?
+    let b = raw_file.view_of()
+    let n = b.len()
+
+    let raw_records: Vec<str> = []
+    let dn_l: Vec<str> = []
+    let xn_l: Vec<str> = []
+    let lb_l: Vec<str> = []
+    let dt_l: Vec<str> = []
+    let sp_l: Vec<str> = []
+    let cls_l: Vec<str> = []
+    let sort_name: Vec<str> = []
+    let rec_tokens: Vec<Vec<u32>> = []
+    let token_to_id: Map<str, u32> = Map.new()
+    let postings: Vec<Vec<u32>> = []
+
+    // Locate top-level `"records":[` inside the root JSON object.
+    let pos = skip_ws(b, 0)
+    if pos >= n || b[pos] != 123 {
+        fail std.Malformed { at: pos }
+    }
+    pos += 1
+    let found_records = false
+    while pos < n {
+        pos = skip_ws(b, pos)
+        if pos >= n || b[pos] == 125 { break }
+        let (key, next_p) = parse_json_str(b, pos)
+        if next_p == std.u64.MAX { fail std.Malformed { at: pos } }
+        pos = skip_ws(b, next_p)
+        if pos >= n || b[pos] != 58 { fail std.Malformed { at: pos } }
+        pos = skip_ws(b, pos + 1)
+        if key == "records" {
+            if pos >= n || b[pos] != 91 { fail std.Malformed { at: pos } }
+            found_records = true
+            pos += 1
+            // Parse each record object in the array
+            while pos < n {
+                pos = skip_ws(b, pos)
+                if pos >= n { fail std.Malformed { at: pos } }
+                if b[pos] == 93 { pos += 1; break }
+                if b[pos] != 123 {
+                    pos = skip_json_value(b, pos)
+                    if pos == std.u64.MAX { fail std.Malformed { at: pos } }
+                } else {
+                    let obj_start = pos
+                    pos += 1
+                    let r_dn = ""
+                    let r_xn = ""
+                    let r_lb = ""
+                    let r_dt = ""
+                    let r_sp = ""
+                    let r_cls_buf = std.bytes.Bytes.new()
+                    let first_cls = true
+
+                    while pos < n {
+                        pos = skip_ws(b, pos)
+                        if pos >= n { fail std.Malformed { at: pos } }
+                        if b[pos] == 125 { pos += 1; break }
+                        let (fk, fp) = parse_json_str(b, pos)
+                        if fp == std.u64.MAX { fail std.Malformed { at: pos } }
+                        pos = skip_ws(b, fp)
+                        if pos >= n || b[pos] != 58 { fail std.Malformed { at: pos } }
+                        pos = skip_ws(b, pos + 1)
+                        if fk == "def_name" && pos < n && b[pos] == 34 {
+                            let (v, vp) = parse_json_str(b, pos)
+                            r_dn = move v
+                            pos = vp
+                        } else if fk == "xml_name" && pos < n && b[pos] == 34 {
+                            let (v, vp) = parse_json_str(b, pos)
+                            r_xn = move v
+                            pos = vp
+                        } else if fk == "label" && pos < n && b[pos] == 34 {
+                            let (v, vp) = parse_json_str(b, pos)
+                            r_lb = move v
+                            pos = vp
+                        } else if fk == "def_type" && pos < n && b[pos] == 34 {
+                            let (v, vp) = parse_json_str(b, pos)
+                            r_dt = move v
+                            pos = vp
+                        } else if fk == "source_pack" && pos < n && b[pos] == 34 {
+                            let (v, vp) = parse_json_str(b, pos)
+                            r_sp = move v
+                            pos = vp
+                        } else if fk == "classes" && pos < n && b[pos] == 91 {
+                            pos += 1
+                            while pos < n {
+                                pos = skip_ws(b, pos)
+                                if pos >= n { fail std.Malformed { at: pos } }
+                                if b[pos] == 93 { pos += 1; break }
+                                if b[pos] == 34 {
+                                    let (cv, cp) = parse_json_str(b, pos)
+                                    if !first_cls { r_cls_buf.push_byte(32) }
+                                    first_cls = false
+                                    r_cls_buf.push_str(cv)
+                                    pos = cp
+                                } else {
+                                    pos = skip_json_value(b, pos)
+                                    if pos == std.u64.MAX { fail std.Malformed { at: pos } }
+                                }
+                                pos = skip_ws(b, pos)
+                                if pos < n && b[pos] == 44 { pos += 1 }
+                            }
+                        } else {
+                            pos = skip_json_value(b, pos)
+                            if pos == std.u64.MAX { fail std.Malformed { at: pos } }
+                        }
+                        pos = skip_ws(b, pos)
+                        if pos < n && b[pos] == 44 { pos += 1 }
+                    }
+
+                    let obj_end = pos
+                    let raw_obj = std.text.from_utf8_slice(b[obj_start..obj_end]) catch { std.Malformed { .. } => "{}" }
+                    let r_cls = r_cls_buf.to_str() catch { std.Malformed { .. } => "" }
+                    let rec_idx = raw_records.len().to_u32()
+                    require_ascii(std.bytes.of_str("$r_dn$r_xn$r_lb$r_dt$r_sp$r_cls").view_of())?
+
+                    let rtoks: Vec<u32> = []
+                    tokenize_record_field(r_dn, mut token_to_id, mut postings, mut rtoks)
+                    tokenize_record_field(r_xn, mut token_to_id, mut postings, mut rtoks)
+                    tokenize_record_field(r_lb, mut token_to_id, mut postings, mut rtoks)
+                    tokenize_record_field(r_dt, mut token_to_id, mut postings, mut rtoks)
+                    tokenize_record_field(r_sp, mut token_to_id, mut postings, mut rtoks)
+                    tokenize_record_field(r_cls, mut token_to_id, mut postings, mut rtoks)
+
+                    for ti in 0..rtoks.len() {
+                        let tid = rtoks[ti].to_u64()
+                        postings[tid].push(rec_idx)
+                    }
+
+                    let sname = if r_dn.len() > 0 { r_dn.clone() } else { r_xn.clone() }
+                    raw_records.push(move raw_obj)
+                    dn_l.push(ascii_lower_str(r_dn))
+                    xn_l.push(ascii_lower_str(r_xn))
+                    lb_l.push(ascii_lower_str(r_lb))
+                    dt_l.push(ascii_lower_str(r_dt))
+                    sp_l.push(ascii_lower_str(r_sp))
+                    cls_l.push(ascii_lower_str(r_cls))
+                    sort_name.push(move sname)
+                    rec_tokens.push(move rtoks)
+                }
+                pos = skip_ws(b, pos)
+                if pos < n && b[pos] == 44 { pos += 1 }
+            }
+            break
+        } else {
+            pos = skip_json_value(b, pos)
+            if pos == std.u64.MAX { fail std.Malformed { at: pos } }
+        }
+        pos = skip_ws(b, pos)
+        if pos < n && b[pos] == 44 { pos += 1 }
+    }
+
+    if !found_records {
+        fail std.Malformed { at: pos }
+    }
+
+    NativeIndex {
+        raw_records: move raw_records,
+        dn_l: move dn_l,
+        xn_l: move xn_l,
+        lb_l: move lb_l,
+        dt_l: move dt_l,
+        sp_l: move sp_l,
+        cls_l: move cls_l,
+        sort_name: move sort_name,
+        rec_tokens: move rec_tokens,
+        token_to_id: move token_to_id,
+        postings: move postings,
+    }
+}
+
+@derive(std.Json)
+pub struct SearchRequest {
+    pub query: str
+    pub def_type: str
+    pub source_pack: str
+    pub limit: u64
+    pub compact: bool
+}
+
+@derive(Copy)
+priv struct ScoredHit {
+    score: f64
+    idx: u32
+}
+
+// Intersect two sorted ascending [u32] slices into a new sorted Vec<u32>.
+priv fn intersect_sorted(a: [u32], b: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    let alen = a.len()
+    let blen = b.len()
+    while i < alen && j < blen {
+        let av = a[i]
+        let bv = b[j]
+        if av == bv {
+            out.push(av)
+            i += 1
+            j += 1
+        } else if av < bv {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn round2_f64(x: f64) -> str {
+    // Format score rounded to 2 decimal places (matching Python round(score, 2))
+    let scaled = (x * 100.0 + 0.5).to_u64()
+    let whole = scaled / 100
+    let frac = scaled % 100
+    let out = std.bytes.Bytes.with_capacity(16)
+    out.push_u64(whole)
+    out.push_byte(46) // '.'
+    if frac == 0 {
+        out.push_byte(48)
+    } else if frac % 10 == 0 {
+        out.push_u64(frac / 10)
+    } else {
+        if frac < 10 { out.push_byte(48) }
+        out.push_u64(frac)
+    }
+    out.to_str() catch { std.Malformed { .. } => "0.0" }
+}
+
+priv fn extract_query_tokens(q: str) -> Vec<str> {
+    let b = std.bytes.of_str(q)
+    let n = b.len()
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        if s_is_tok(b[i]) {
+            let start = i
+            while i < n && s_is_tok(b[i]) { i += 1 }
+            let s = q[start..i].clone()
+            if !seen.contains(s) {
+                let _ = seen.insert(s.clone())
+                out.push(move s)
+            }
+        } else {
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while j < n {
+        if s_is_alnum(b[j]) {
+            let start = j
+            while j < n && s_is_alnum(b[j]) { j += 1 }
+            let s = q[start..j].clone()
+            if !seen.contains(s) {
+                let _ = seen.insert(s.clone())
+                out.push(move s)
+            }
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+priv fn write_compact_record(mut out: std.bytes.Bytes, raw: str, score_str: str) {
+    // Extract compact fields from raw record JSON object:
+    // score, def_type, def_name?, xml_name?(!=def_name), label?, parent_name?, source_pack?, abstract?(if true), may_require?, classes?
+    let b = std.bytes.of_str(raw)
+    let n = b.len()
+    let pos = skip_ws(b, 0)
+    if pos >= n || b[pos] != 123 {
+        out.push_str("{\"score\":")
+        out.push_str(score_str)
+        out.push_byte(125)
+        return
+    }
+    pos += 1
+    let f_dt = ""
+    let has_dt = false
+    let f_dn = ""
+    let f_xn = ""
+    let f_lb = ""
+    let f_pn = ""
+    let f_sp = ""
+    let f_abs = false
+    let f_mr = ""
+    let f_cls_raw = ""
+
+    while pos < n {
+        pos = skip_ws(b, pos)
+        if pos >= n || b[pos] == 125 { break }
+        let (fk, fp) = parse_json_str(b, pos)
+        if fp == std.u64.MAX { break }
+        pos = skip_ws(b, fp)
+        if pos >= n || b[pos] != 58 { break }
+        pos = skip_ws(b, pos + 1)
+        let vstart = pos
+        if fk == "def_type" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_dt = move v
+            has_dt = true
+            pos = vp
+        } else if fk == "def_name" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_dn = move v
+            pos = vp
+        } else if fk == "xml_name" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_xn = move v
+            pos = vp
+        } else if fk == "label" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_lb = move v
+            pos = vp
+        } else if fk == "parent_name" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_pn = move v
+            pos = vp
+        } else if fk == "source_pack" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_sp = move v
+            pos = vp
+        } else if fk == "may_require" && pos < n && b[pos] == 34 {
+            let (v, vp) = parse_json_str(b, pos)
+            f_mr = move v
+            pos = vp
+        } else if fk == "abstract" {
+            let vend = skip_json_value(b, pos)
+            if vend != std.u64.MAX && vend - vstart == 4 && b[vstart] == 116 {
+                f_abs = true
+            }
+            pos = vend
+        } else if fk == "classes" && pos < n && b[pos] == 91 {
+            let vend = skip_json_value(b, pos)
+            if vend != std.u64.MAX {
+                f_cls_raw = raw[vstart..vend].clone()
+            }
+            pos = vend
+        } else {
+            pos = skip_json_value(b, pos)
+        }
+        if pos == std.u64.MAX { break }
+        pos = skip_ws(b, pos)
+        if pos < n && b[pos] == 44 { pos += 1 }
+    }
+
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    out.push_str("{\"score\":")
+    out.push_str(score_str)
+    out.push_str(",\"def_type\":")
+    if has_dt { std.json.push_str_with(mut out, f_dt, opts) } else { out.push_str("null") }
+    if f_dn.len() > 0 {
+        out.push_str(",\"def_name\":")
+        std.json.push_str_with(mut out, f_dn, opts)
+    }
+    if f_xn.len() > 0 && f_xn != f_dn {
+        out.push_str(",\"xml_name\":")
+        std.json.push_str_with(mut out, f_xn, opts)
+    }
+    if f_lb.len() > 0 {
+        out.push_str(",\"label\":")
+        std.json.push_str_with(mut out, f_lb, opts)
+    }
+    if f_pn.len() > 0 {
+        out.push_str(",\"parent_name\":")
+        std.json.push_str_with(mut out, f_pn, opts)
+    }
+    if f_sp.len() > 0 {
+        out.push_str(",\"source_pack\":")
+        std.json.push_str_with(mut out, f_sp, opts)
+    }
+    if f_abs {
+        out.push_str(",\"abstract\":true")
+    }
+    if f_mr.len() > 0 {
+        out.push_str(",\"may_require\":")
+        std.json.push_str_with(mut out, f_mr, opts)
+    }
+    if f_cls_raw.len() > 2 {
+        out.push_str(",\"classes\":")
+        out.push_str(f_cls_raw)
+    }
+    out.push_byte(125)
+}
+
+pub fn search_native_index(idx: NativeIndex, req_bytes: [u8]) -> std.bytes.Bytes fails { std.json.Bad, std.Malformed } {
+    let req_str = std.text.from_utf8_slice(req_bytes)?
+    let req = std.json.decode<SearchRequest>(req_str)?
+
+    let parts = req.query.split("|")
+    let sub_q: Vec<str> = []
+    let sub_tok_count: Vec<u64> = []
+    let sub_tids: Vec<Vec<u32>> = []
+    for i in 0..parts.len() {
+        let p = ascii_lower_str(parts[i].trim())
+        if p.len() > 0 {
+            let qt = extract_query_tokens(p)
+            let tids: Vec<u32> = []
+            for k in 0..qt.len() {
+                if idx.token_to_id.lookup(qt[k]) is .Some(tid) {
+                    tids.push(tid)
+                }
+            }
+            sub_q.push(move p)
+            sub_tok_count.push(qt.len())
+            sub_tids.push(move tids)
+        }
+    }
+    if sub_q.len() == 0 {
+        let empty = std.bytes.Bytes.with_capacity(32)
+        empty.push_str("{\"total\":0,\"results\":[]}")
+        return empty
+    }
+
+    let dt_filter = ascii_lower_str(req.def_type.trim())
+    let sp_filter = ascii_lower_str(req.source_pack.trim())
+    let cap = if req.limit > 0 { req.limit } else { 1 }
+    let n_recs = idx.raw_records.len()
+
+    // Track candidate membership with a flat byte array (O(1) insert/lookup, zero hashing!)
+    let is_cand = Vec.filled<u8>(n_recs, 0)
+    let cand_list: Vec<u32> = []
+    let substring_queries: Vec<str> = []
+
+    for si in 0..sub_q.len() {
+        let q = sub_q[si]
+        let qt_len = sub_tok_count[si]
+        let tids = sub_tids[si]
+        let sub_cands: Vec<u32> = []
+        let sub_needs_substring = false
+
+        if qt_len == 0 {
+            sub_needs_substring = true
+        } else if tids.len() == qt_len {
+            // All query tokens exist in postings: intersect shortest-first
+            // Sort tids by posting list length
+            let sorted_tids = tids.clone()
+            sorted_tids.sort_by { a, b =>
+                let la = idx.postings[a.to_u64()].len()
+                let lb = idx.postings[b.to_u64()].len()
+                if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+            }
+            let inter: Vec<u32> = if sorted_tids.len() == 1 {
+                idx.postings[sorted_tids[0].to_u64()].clone()
+            } else {
+                let acc = intersect_sorted(
+                    idx.postings[sorted_tids[0].to_u64()].view_of(),
+                    idx.postings[sorted_tids[1].to_u64()].view_of()
+                )
+                let k: u64 = 2
+                while k < sorted_tids.len() && acc.len() > 0 {
+                    acc = intersect_sorted(acc.view_of(), idx.postings[sorted_tids[k].to_u64()].view_of())
+                    k += 1
+                }
+                acc
+            }
+            if inter.len() > 0 {
+                sub_cands = move inter
+            } else {
+                for t in 0..sorted_tids.len() {
+                    let plist = idx.postings[sorted_tids[t].to_u64()]
+                    for pi in 0..plist.len() {
+                        sub_cands.push(plist[pi])
+                    }
+                }
+            }
+        } else {
+            for t in 0..tids.len() {
+                let plist = idx.postings[tids[t].to_u64()]
+                for pi in 0..plist.len() {
+                    sub_cands.push(plist[pi])
+                }
+            }
+            sub_needs_substring = true
+        }
+
+        let added_any = false
+        for ci in 0..sub_cands.len() {
+            let ridx = sub_cands[ci]
+            let ri = ridx.to_u64()
+            let dt_ok = dt_filter.len() == 0 || idx.dt_l[ri] == dt_filter
+            let sp_ok = sp_filter.len() == 0 || idx.sp_l[ri].contains(sp_filter)
+            if dt_ok && sp_ok {
+                added_any = true
+                if is_cand[ri] == 0 {
+                    is_cand[ri] = 1
+                    cand_list.push(ridx)
+                }
+            }
+        }
+        if sub_needs_substring || !added_any {
+            substring_queries.push(q.clone())
+        }
+    }
+
+    if substring_queries.len() > 0 {
+        for ri in 0..n_recs {
+            if is_cand[ri] != 0 { continue }
+            if dt_filter.len() > 0 && idx.dt_l[ri] != dt_filter { continue }
+            if sp_filter.len() > 0 && !idx.sp_l[ri].contains(sp_filter) { continue }
+            let matched = false
+            for sqi in 0..substring_queries.len() {
+                let q = substring_queries[sqi]
+                if idx.dn_l[ri].contains(q) || (idx.xn_l[ri].len() > 0 && idx.xn_l[ri].contains(q)) || idx.lb_l[ri].contains(q) || (idx.cls_l[ri].len() > 0 && idx.cls_l[ri].contains(q)) {
+                    matched = true
+                    break
+                }
+            }
+            if matched {
+                is_cand[ri] = 1
+                cand_list.push(ri.to_u32())
+            }
+        }
+    }
+
+    // Score candidates
+    let scored: Vec<ScoredHit> = []
+    for ci in 0..cand_list.len() {
+        let ridx = cand_list[ci]
+        let ri = ridx.to_u64()
+        let dn = idx.dn_l[ri]
+        let xn = idx.xn_l[ri]
+        let lb = idx.lb_l[ri]
+        let cls = idx.cls_l[ri]
+        let rtoks = idx.rec_tokens[ri]
+        let best: f64 = 0.0
+
+        for si in 0..sub_q.len() {
+            let q = sub_q[si]
+            let qt_len = sub_tok_count[si]
+            let tids = sub_tids[si]
+            let score: f64 = 0.0
+            if dn == q || (xn.len() > 0 && xn == q) {
+                score += 100.0
+            }
+            if lb == q {
+                score += 80.0
+            }
+            if dn.contains(q) || (xn.len() > 0 && xn.contains(q)) {
+                score += 35.0
+            }
+            if lb.contains(q) {
+                score += 25.0
+            }
+            if cls.len() > 0 && cls.contains(q) {
+                score += 30.0
+            }
+            if qt_len > 0 && tids.len() > 0 {
+                let overlap: u64 = 0
+                for ti in 0..tids.len() {
+                    let target = tids[ti]
+                    for rk in 0..rtoks.len() {
+                        if rtoks[rk] == target {
+                            overlap += 1
+                            break
+                        }
+                    }
+                }
+                if overlap > 0 {
+                    let ov = overlap.to_f64()
+                    score += 8.0 * ov + (4.0 * ov / std.f64.sqrt(qt_len.to_f64()))
+                }
+            }
+            if score > best {
+                best = score
+            }
+        }
+        if best > 0.0 {
+            scored.push(ScoredHit { score: best, idx: ridx })
+        }
+    }
+
+    let total = scored.len()
+    scored.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else {
+            let na = idx.sort_name[a.idx.to_u64()]
+            let nb = idx.sort_name[b.idx.to_u64()]
+            if na < nb { .Less } else if na > nb { .Greater } else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+        }
+    }
+
+    let take = if cap < total { cap } else { total }
+    let out = std.bytes.Bytes.with_capacity(take * 256 + 64)
+    out.push_str("{\"total\":")
+    out.push_u64(total)
+    out.push_str(",\"results\":[")
+    for i in 0..take {
+        if i > 0 { out.push_byte(44) }
+        let hit = scored[i]
+        let score_str = round2_f64(hit.score)
+        let raw = idx.raw_records[hit.idx.to_u64()]
+        if req.compact {
+            write_compact_record(mut out, raw, score_str)
+        } else {
+            // Splice `"score":<score>,` right after the opening '{' of raw JSON record
+            if raw.len() >= 2 {
+                out.push_str("{\"score\":")
+                out.push_str(score_str)
+                out.push_byte(44)
+                out.push_str(raw[1..raw.len()])
+            } else {
+                out.push_str("{\"score\":")
+                out.push_str(score_str)
+                out.push_byte(125)
+            }
+        }
+    }
+    out.push_str("]}")
+    out
+}

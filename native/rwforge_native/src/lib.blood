@@ -1,0 +1,122 @@
+// RimWorldForge native Blood engine (cdylib).
+// Exposes C ABI entry points for Python ctypes via zero-overhead byte buffers.
+
+priv fn write_result(data: [u8], mut out: [u8], mut out_len: u64) -> u64 {
+    let n = data.len()
+    out_len = n
+    if n <= out.len() {
+        for i in 0..n {
+            out[i] = data[i]
+        }
+        return 0
+    }
+    let b = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(data)
+    match std.hot.try_box_new_shared(move b) {
+        .Ok(handle) => handle
+        .Err(_) => std.u64.MAX
+    }
+}
+
+@export("rwforge_native_version")
+pub fn rwforge_native_version(mut out: [u8], mut out_len: u64) -> u64 {
+    let v = "rwforge_native/0.4.2-blood"
+    write_result(std.bytes.of_str(v), mut out, mut out_len)
+}
+
+@export("rwforge_analyze_log")
+pub fn rwforge_analyze_log(req: [u8], mut out: [u8], mut out_len: u64) -> u64 {
+    provide { std.sys.Host } {
+        let res: Option<std.bytes.Bytes> = try analyze_log_json(req)
+        match res {
+            .Some(b) => write_result(b.view_of(), mut out, mut out_len)
+            .None => {
+                out_len = 0
+                std.u64.MAX
+            }
+        }
+    }
+}
+
+@export("rwforge_index_open")
+pub fn rwforge_index_open(path_bytes: [u8]) -> u64 {
+    provide { std.sys.Host } {
+        let res: Option<NativeIndex> = try open_index_from_path(path_bytes)
+        match res {
+            .Some(idx) => {
+                match std.hot.try_box_new_shared(move idx) {
+                    .Ok(handle) => handle
+                    .Err(_) => 0
+                }
+            }
+            .None => 0
+        }
+    }
+}
+
+@export("rwforge_index_close")
+pub fn rwforge_index_close(handle: u64) -> i32 {
+    if handle == 0 {
+        return 0
+    }
+    if std.hot.try_box_drop<NativeIndex>(handle) { 0 } else { -1 }
+}
+
+@export("rwforge_index_search")
+pub fn rwforge_index_search(handle: u64, req: [u8], mut out: [u8], mut out_len: u64) -> u64 {
+    if handle == 0 {
+        out_len = 0
+        return std.u64.MAX
+    }
+    let res_opt: Option<Option<std.bytes.Bytes>> = std.hot.try_with_box<NativeIndex, Option<std.bytes.Bytes>>(handle) { idx =>
+        let r: Option<std.bytes.Bytes> = try search_native_index(idx, req)
+        r
+    }
+    match res_opt {
+        .Some(.Some(b)) => write_result(b.view_of(), mut out, mut out_len)
+        _ => {
+            out_len = 0
+            std.u64.MAX
+        }
+    }
+}
+
+@export("rwforge_parse_defs")
+pub fn rwforge_parse_defs(req: [u8], mut out: [u8], mut out_len: u64) -> u64 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let res: Option<std.bytes.Bytes> = try parse_defs_native(req)
+        match res {
+            .Some(b) => write_result(b.view_of(), mut out, mut out_len)
+            .None => {
+                out_len = 0
+                std.u64.MAX
+            }
+        }
+    }
+}
+
+@export("rwforge_take_buf")
+pub fn rwforge_take_buf(handle: u64, mut out: [u8], mut out_len: u64) -> i32 {
+    if handle == 0 {
+        out_len = 0
+        return -1
+    }
+    match std.hot.try_box_into_inner<std.bytes.Bytes>(handle) {
+        .Some(b) => {
+            let view = b.view_of()
+            let n = view.len()
+            out_len = n
+            if n > out.len() {
+                return -2
+            }
+            for i in 0..n {
+                out[i] = view[i]
+            }
+            0
+        }
+        .None => {
+            out_len = 0
+            -1
+        }
+    }
+}

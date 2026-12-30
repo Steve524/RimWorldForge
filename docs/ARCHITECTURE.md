@@ -12,6 +12,8 @@ Turn a general AI model into a disciplined RimWorld mod engineer without requiri
 
 Re-indexing is incremental. The index file lists each Def file it read with its size and timestamps, and the next run parses only files that differ. Which files load is always worked out fresh. A checksum covers the index text and the indexer code, so a damaged index or a Forge update leads to a full build. Delete the index file to force one.
 
+`native/rwforge_native/` is an optional Blood library for parsing Def files, searching the index and reading logs. Python is the reference: Blood hands back any input it does not model exactly, and Python handles it. The checksum also covers the library, so switching engines leads to a full build.
+
 The index intentionally stores a compact record plus source path. It also records `Abstract` and `MayRequire`, and `inspect` returns the ParentName chain so an agent can walk inheritance without Forge pretending to reproduce `Verse.XmlInheritance` merging.
 
 Log evidence is version-aware: 1.6 reads `LocalLow/.../Player.log`; 1.7 reads `Logs/Player.log` and `harmony.log.txt`. Harmony `_PatchN` wrapper frames are de-mangled to the patched method, and repeated storms are grouped by signature. `rwforge inspect` reopens the source file to return raw XML on demand. The AI pays context for one relevant example, not the whole game.

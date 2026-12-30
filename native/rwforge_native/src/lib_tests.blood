@@ -1,0 +1,72 @@
+// Native Blood unit and invariant tests for rwforge_native.
+
+test "classify_kinds matches core RimWorld error families" {
+    let k1 = classify_kinds("XML error: Could not resolve cross-reference to Verse.ThingDef")
+    assert(k1.contains("cross_reference"))
+    assert(k1.contains("xml"))
+
+    let k2 = classify_kinds("NullReferenceException: boom at (wrapper dynamic-method) Verse.A:Verse.A.Tick_Patch2 ()")
+    assert(k2.contains("exception"))
+    assert(k2.contains("harmony_wrapper"))
+
+    let k3 = classify_kinds("Normal info line: loaded 120 defs in 4ms")
+    assert(k3.len() == 0)
+}
+
+test "demangle_methods and storm_signature normalize dynamic wrappers and numbers" {
+    let a = "[Ref A1B2] (wrapper dynamic-method) MonoMod:Verse.Thing.Tick_Patch1 failed at 0xFF01 step 42"
+    let b = "[Ref C3D4] (wrapper dynamic-method) MonoMod:Verse.Thing.Tick_Patch9 failed at 0x1234 step 999"
+    let m = demangle_methods(a)
+    assert(m.len() == 1)
+    assert(m[0] == "Verse.Thing.Tick")
+    assert(storm_signature(a) == storm_signature(b))
+}
+
+test "redact_text strips paths, steamids, ips, and emails" {
+    let raw = "err C:\\Users\\Alice\\RimWorld /home/bob/rw 76561198012345678 192.168.1.42 alice@example.org"
+    let out = redact_text(raw, "C:\\Users\\Alice")
+    assert(!out.contains("Alice"))
+    assert(!out.contains("bob"))
+    assert(!out.contains("76561198012345678"))
+    assert(!out.contains("192.168.1.42"))
+    assert(!out.contains("alice@example.org"))
+    assert(out.contains("%USERPROFILE%"))
+    assert(out.contains("$$HOME"))
+    assert(out.contains("<steamid>"))
+    assert(out.contains("<ip>"))
+    assert(out.contains("<email>"))
+}
+
+priv fn parsed(xml: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let item = WorkItem { path: "D.xml", pack: "Core" }
+    parse_defs_file(mut out, std.bytes.of_str(xml), item) catch { _ => { return "refused" } }
+    out.to_str() catch { _ => "not utf-8" }
+}
+
+test "parse_defs_file writes records and tex paths" {
+    let got = parsed("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Defs><!-- c --><ThingDef Name=\"BaseGun\" Abstract=\"True\"><defName> Gun </defName><label>a &amp; b</label><li Class=\"C\"/><graphicData><texPath>T/G</texPath></graphicData></ThingDef></Defs>")
+    assert(got == "[[{\"def_type\":\"ThingDef\",\"def_name\":\"Gun\",\"label\":\"a & b\",\"parent_name\":null,\"source_pack\":\"Core\",\"source_file\":\"D.xml\",\"xml_tag_count\":6,\"abstract\":true,\"may_require\":null,\"xml_name\":\"BaseGun\",\"classes\":[\"C\"]}],[\"T/G\"]]")
+}
+
+test "parse_defs_file refuses what it cannot vouch for" {
+    let bad = [
+        "<Defs><ThingDef></Defs>", "<Defs/>tail", "<Defs>&nope;</Defs>", "<Defs>&#99999999;</Defs>", "<Defs a='1' a='2'/>",
+        "<Defs a='1'b='2'/>", "<!DOCTYPE Defs><Defs/>", "<Defs xmlns='x'/>", "<a:Defs/>", "<Defs>]]></Defs>", "<Defs><!-- a -- b --></Defs>",
+        "<?xml version=\"1.0\" encoding=\"utf-16\"?><Defs/>", "", "<", "<Defs", "<Defs a", "<Defs a=", "<Defs a='", "<Defs>&", "<Defs><![CDATA[", "<!--"
+    ]
+    for i in 0..bad.len() { assert(parsed(bad[i]) == "refused") }
+}
+
+test "a parsed file round-trips through the search index" {
+    provide { std.sys.MemFs } {
+        let records = parsed("<Defs><ThingDef><defName>Gun_Plasma</defName></ThingDef></Defs>")
+        std.sys.write_text("/index.json", "{\"records\":${records[1..(records.len() - 4)]},\"files\":[],\"seal\":\"x\"}") catch { _ => assert(false) }
+        let idx = open_index_from_path(std.bytes.of_str("/index.json")) catch { _ => { assert(false); return } }
+        let req = "{\"query\":\"plasma\",\"def_type\":\"\",\"source_pack\":\"\",\"limit\":10,\"compact\":true}"
+        let hits = search_native_index(idx, std.bytes.of_str(req)) catch { _ => { assert(false); std.bytes.Bytes.new() } }
+        let text = hits.to_str() catch { _ => "err" }
+        assert(text.contains("\"total\":1"))
+        assert(text.contains("\"def_name\":\"Gun_Plasma\""))
+    }
+}

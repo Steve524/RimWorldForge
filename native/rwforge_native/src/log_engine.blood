@@ -1,0 +1,1234 @@
+// Native Blood log analyzer for RimWorld Player.log and harmony.log.txt.
+// Exact semantic parity with src/rwforge/logs.py.
+
+priv fn to_lower_ascii(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 11 || b == 12 || b == 13
+}
+
+priv fn is_method_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95 || b == 46 || b == 96 || b == 43
+}
+
+priv fn is_email_local_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 46 || b == 43 || b == 45
+}
+
+priv fn is_email_host_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 45
+}
+
+priv fn is_email_tld_byte(b: u8) -> bool {
+    is_word_byte(b) || b == 46 || b == 45
+}
+
+// Case-insensitive substring search for lowercase ASCII needle in haystack[from..].
+// Returns index or std.u64.MAX if not found.
+priv fn find_ci_from(hay: [u8], needle: [u8], from: u64) -> u64 {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 {
+        return from
+    }
+    if nlen > hlen || from > hlen - nlen {
+        return std.u64.MAX
+    }
+    let first = needle[0]
+    let limit = hlen - nlen
+    let i: u64 = from
+    while i <= limit {
+        if to_lower_ascii(hay[i]) == first {
+            let j: u64 = 1
+            let ok = true
+            while j < nlen {
+                if to_lower_ascii(hay[i + j]) != needle[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+            if ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    std.u64.MAX
+}
+
+priv fn contains_ci(hay: [u8], needle: str) -> bool {
+    find_ci_from(hay, std.bytes.of_str(needle), 0) != std.u64.MAX
+}
+
+priv fn contains_ci_after(hay: [u8], first: str, second: str) -> bool {
+    let f = std.bytes.of_str(first)
+    let p = find_ci_from(hay, f, 0)
+    if p == std.u64.MAX {
+        return false
+    }
+    find_ci_from(hay, std.bytes.of_str(second), p + f.len()) != std.u64.MAX
+}
+
+priv fn contains_word_ci(hay: [u8], needle: str, need_end_boundary: bool) -> bool {
+    let nb = std.bytes.of_str(needle)
+    let nlen = nb.len()
+    let hlen = hay.len()
+    let pos: u64 = 0
+    while pos <= hlen {
+        let idx = find_ci_from(hay, nb, pos)
+        if idx == std.u64.MAX {
+            return false
+        }
+        let left_ok = idx == 0 || !is_word_byte(hay[idx - 1])
+        let right_ok = if !need_end_boundary {
+            true
+        } else {
+            let end = idx + nlen
+            end >= hlen || !is_word_byte(hay[end])
+        }
+        if left_ok && right_ok {
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+priv fn has_patch_suffix_ci(hay: [u8]) -> bool {
+    let nb = std.bytes.of_str("_patch")
+    let hlen = hay.len()
+    let pos: u64 = 0
+    while pos <= hlen {
+        let idx = find_ci_from(hay, nb, pos)
+        if idx == std.u64.MAX {
+            return false
+        }
+        let after = idx + 6
+        if after < hlen && is_ascii_digit(hay[after]) {
+            return true
+        }
+        pos = idx + 1
+    }
+    false
+}
+
+// Match [Ref <hex>+] (case-sensitive, matching AGGREGATE_PATTERNS["duplicate_stack_ref"])
+priv fn find_dup_ref(hay: [u8], from: u64) -> (u64, u64) {
+    let hlen = hay.len()
+    let i = from
+    while i + 6 <= hlen {
+        if hay[i] == 91 && hay[i + 1] == 82 && hay[i + 2] == 101 && hay[i + 3] == 102 && hay[i + 4] == 32 {
+            let j = i + 5
+            let hex_start = j
+            while j < hlen && is_ascii_hex(hay[j]) {
+                j += 1
+            }
+            if j > hex_start && j < hlen && hay[j] == 93 {
+                let end = j + 1
+                // optional \s*(Duplicate stacktrace, see ref for original)?
+                let ws_end = end
+                while ws_end < hlen && is_space_byte(hay[ws_end]) {
+                    ws_end += 1
+                }
+                let phrase = std.bytes.of_str("Duplicate stacktrace, see ref for original")
+                let plen = phrase.len()
+                if ws_end + plen <= hlen {
+                    let k: u64 = 0
+                    let matched = true
+                    while k < plen {
+                        if hay[ws_end + k] != phrase[k] {
+                            matched = false
+                            break
+                        }
+                        k += 1
+                    }
+                    if matched {
+                        return (i, ws_end + plen)
+                    }
+                }
+                return (i, ws_end)
+            }
+        }
+        i += 1
+    }
+    (std.u64.MAX, std.u64.MAX)
+}
+
+priv fn has_dup_ref(hay: [u8]) -> bool {
+    let (s, _) = find_dup_ref(hay, 0)
+    s != std.u64.MAX
+}
+
+// Fast ASCII trigger pre-check (superset of all 11 patterns, zero allocations).
+priv fn may_trigger_bytes(hay: [u8]) -> bool {
+    let hlen = hay.len()
+    if hlen < 6 {
+        return false
+    }
+    // Quick scan for key anchor letters to skip 95%+ of noise lines fast.
+    // Check rarest / broadest triggers:
+    let i: u64 = 0
+    while i < hlen {
+        let c = to_lower_ascii(hay[i])
+        if c == 120 { // 'x': xml, xpath, exception, cross-reference(no), etc.
+            if i + 2 < hlen {
+                let c1 = to_lower_ascii(hay[i + 1])
+                let c2 = to_lower_ascii(hay[i + 2])
+                if (c1 == 109 && c2 == 108) || (c1 == 112 && c2 == 97) || (c1 == 99 && c2 == 101) {
+                    return true
+                }
+            }
+        } else if c == 95 { // '_': _patch
+            if i + 6 < hlen && to_lower_ascii(hay[i + 1]) == 112 && to_lower_ascii(hay[i + 2]) == 97 && to_lower_ascii(hay[i + 3]) == 116 && to_lower_ascii(hay[i + 4]) == 99 && to_lower_ascii(hay[i + 5]) == 104 && is_ascii_digit(hay[i + 6]) {
+                return true
+            }
+        } else if c == 40 { // '(': (wrapper dynamic-method)
+            if i + 8 < hlen && to_lower_ascii(hay[i + 1]) == 119 && to_lower_ascii(hay[i + 2]) == 114 && to_lower_ascii(hay[i + 3]) == 97 {
+                return true
+            }
+        } else if c == 91 { // '[': [def error]
+            if i + 10 < hlen && to_lower_ascii(hay[i + 1]) == 100 && to_lower_ascii(hay[i + 2]) == 101 && to_lower_ascii(hay[i + 3]) == 102 {
+                return true
+            }
+        } else if c == 104 { // 'h': harmony
+            if i + 6 < hlen && to_lower_ascii(hay[i + 1]) == 97 && to_lower_ascii(hay[i + 2]) == 114 && to_lower_ascii(hay[i + 3]) == 109 && to_lower_ascii(hay[i + 4]) == 111 && to_lower_ascii(hay[i + 5]) == 110 && to_lower_ascii(hay[i + 6]) == 121 {
+                return true
+            }
+        } else if c == 112 { // 'p': patchoperation, patching exception
+            if i + 5 < hlen && to_lower_ascii(hay[i + 1]) == 97 && to_lower_ascii(hay[i + 2]) == 116 && to_lower_ascii(hay[i + 3]) == 99 && to_lower_ascii(hay[i + 4]) == 104 {
+                return true
+            }
+        } else if c == 99 { // 'c': could not, cross-reference, checkforduplicatenodes
+            if i + 5 < hlen {
+                let c1 = to_lower_ascii(hay[i + 1])
+                let c2 = to_lower_ascii(hay[i + 2])
+                if (c1 == 111 && c2 == 117) || (c1 == 114 && c2 == 111) || (c1 == 104 && c2 == 101) {
+                    return true
+                }
+            }
+        } else if c == 102 { // 'f': failed to, filenotfoundexception
+            if i + 5 < hlen {
+                let c1 = to_lower_ascii(hay[i + 1])
+                let c2 = to_lower_ascii(hay[i + 2])
+                if (c1 == 97 && c2 == 105) || (c1 == 105 && c2 == 108) {
+                    return true
+                }
+            }
+        } else if c == 103 { // 'g': getbestparentfor
+            if i + 6 < hlen && to_lower_ascii(hay[i + 1]) == 101 && to_lower_ascii(hay[i + 2]) == 116 && to_lower_ascii(hay[i + 3]) == 98 && to_lower_ascii(hay[i + 4]) == 101 && to_lower_ascii(hay[i + 5]) == 115 && to_lower_ascii(hay[i + 6]) == 116 {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn classify_kinds(text: str) -> Vec<str> {
+    let b = std.bytes.of_str(text)
+    let kinds: Vec<str> = []
+    if !may_trigger_bytes(b) {
+        return kinds
+    }
+    // 1. cross_reference
+    if contains_ci(b, "could not resolve cross-reference") || contains_ci(b, "failed to find a named object") {
+        kinds.push("cross_reference")
+    }
+    // 2. xml_inheritance
+    if contains_ci(b, "could not register node") || contains_ci(b, "getbestparentfor") || contains_ci(b, "checkforduplicatenodes") || contains_ci(b, "xmlinheritance") {
+        kinds.push("xml_inheritance")
+    }
+    // 3. xpath
+    if contains_ci(b, "failed to find a node with the given xpath") || contains_ci_after(b, "patchoperation", "failed") || contains_ci_after(b, "patchoperation", "error") || contains_ci(b, "xml patch operation") {
+        kinds.push("xpath")
+    }
+    // 4. def_error
+    if contains_ci(b, "[def error]") {
+        kinds.push("def_error")
+    }
+    // 5. xml
+    if contains_ci(b, "xml error") || contains_ci(b, "xml loader") {
+        kinds.push("xml")
+    }
+    // 6. type_load
+    if contains_ci(b, "typeloadexception") || contains_ci(b, "reflectiontypeloadexception") || contains_ci(b, "could not load type") {
+        kinds.push("type_load")
+    }
+    // 7. assembly
+    if contains_ci(b, "could not load file or assembly") || contains_ci_after(b, "filenotfoundexception", ".dll") {
+        kinds.push("assembly")
+    }
+    // 8. harmony
+    if contains_ci_after(b, "harmony", "exception") || contains_ci_after(b, "harmony", "error") || contains_ci_after(b, "harmony", "failed") || contains_ci(b, "patching exception") {
+        kinds.push("harmony")
+    }
+    // 9. harmony_wrapper
+    if contains_ci(b, "(wrapper dynamic-method)") || has_patch_suffix_ci(b) {
+        kinds.push("harmony_wrapper")
+    }
+    // 10. texture
+    if contains_ci(b, "could not load unityengine.texture") || contains_ci(b, "failed to load texture") || contains_ci(b, "could not load texture") {
+        kinds.push("texture")
+    }
+    // 11. exception
+    if contains_word_ci(b, "nullreferenceexception", true) || contains_word_ci(b, "invalidcastexception", true) || contains_word_ci(b, "argumentexception", true) || contains_word_ci(b, "invalidoperationexception", true) || contains_word_ci(b, "exception:", false) {
+        kinds.push("exception")
+    }
+    kinds
+}
+
+priv fn phase_for_kind(kind: str) -> str {
+    if kind == "cross_reference" { return "def_deserialization" }
+    if kind == "xml_inheritance" { return "xml_inheritance" }
+    if kind == "xpath" { return "xpath_patching" }
+    if kind == "def_error" { return "def_deserialization" }
+    if kind == "xml" { return "xml_registration" }
+    if kind == "type_load" { return "harmony_init" }
+    if kind == "assembly" { return "harmony_init" }
+    if kind == "harmony" { return "harmony_init" }
+    if kind == "harmony_wrapper" { return "harmony_init" }
+    if kind == "texture" { return "render_loop" }
+    if kind == "exception" { return "runtime_tick" }
+    "unknown"
+}
+
+priv fn phase_for_kinds(kinds: Vec<str>) -> str {
+    if kinds.len() == 0 {
+        return "unknown"
+    }
+    phase_for_kind(kinds[0])
+}
+
+// Find next occurrence of `(wrapper dynamic-method)[^:]*:(<method>+?)_Patch\d+`
+// Returns (match_start, match_end, method_start, method_end) or (MAX, MAX, 0, 0).
+priv fn find_wrapper_match(b: [u8], from: u64) -> (u64, u64, u64, u64) {
+    let prefix = std.bytes.of_str("(wrapper dynamic-method)")
+    let plen = prefix.len()
+    let blen = b.len()
+    let search_pos = from
+    while search_pos + plen <= blen {
+        // Exact case-sensitive match for "(wrapper dynamic-method)"
+        let found: u64 = std.u64.MAX
+        let i = search_pos
+        while i + plen <= blen {
+            if b[i] == 40 {
+                let k: u64 = 0
+                let ok = true
+                while k < plen {
+                    if b[i + k] != prefix[k] {
+                        ok = false
+                        break
+                    }
+                    k += 1
+                }
+                if ok {
+                    found = i
+                    break
+                }
+            }
+            i += 1
+        }
+        if found == std.u64.MAX {
+            return (std.u64.MAX, std.u64.MAX, 0, 0)
+        }
+        // Scan [^:]* until ':'
+        let colon = found + plen
+        while colon < blen && b[colon] != 58 {
+            colon += 1
+        }
+        if colon >= blen {
+            return (std.u64.MAX, std.u64.MAX, 0, 0)
+        }
+        let mstart = colon + 1
+        let j = mstart
+        let matched_end: u64 = std.u64.MAX
+        let method_end: u64 = 0
+        while j < blen && is_method_byte(b[j]) {
+            // Non-greedy: check if b[j..] starts with "_Patch" + digit+
+            if j > mstart && j + 7 <= blen && b[j] == 95 && b[j + 1] == 80 && b[j + 2] == 97 && b[j + 3] == 116 && b[j + 4] == 99 && b[j + 5] == 104 && is_ascii_digit(b[j + 6]) {
+                let d = j + 6
+                while d < blen && is_ascii_digit(b[d]) {
+                    d += 1
+                }
+                method_end = j
+                matched_end = d
+                break
+            }
+            j += 1
+        }
+        if matched_end != std.u64.MAX {
+            return (found, matched_end, mstart, method_end)
+        }
+        search_pos = found + 1
+    }
+    (std.u64.MAX, std.u64.MAX, 0, 0)
+}
+
+pub fn demangle_methods(text: str) -> Vec<str> {
+    if !text.contains("_Patch") {
+        return []
+    }
+    let b = std.bytes.of_str(text)
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < b.len() {
+        let (ms, me, mstart, mend) = find_wrapper_match(b, pos)
+        if ms == std.u64.MAX {
+            break
+        }
+        let m = text[mstart..mend].clone()
+        if !seen.contains(m) {
+            seen.insert(m.clone())
+            out.push(move m)
+        }
+        pos = me
+    }
+    out.sort()
+    out
+}
+
+pub fn storm_signature(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let blen = b.len()
+    // Pass 1: replace [Ref HEX]..., (wrapper dynamic-method)...:<method>_PatchN -> <method>, _Patch\d+ -> ""
+    let p1 = std.bytes.Bytes.with_capacity(blen)
+    let i: u64 = 0
+    while i < blen {
+        if b[i] == 91 && i + 5 < blen && b[i + 1] == 82 && b[i + 2] == 101 && b[i + 3] == 102 && b[i + 4] == 32 {
+            let (rs, re) = find_dup_ref(b, i)
+            if rs == i {
+                p1.push_str("[ref]")
+                i = re
+                continue
+            }
+        }
+        if b[i] == 40 {
+            let (ms, me, mstart, mend) = find_wrapper_match(b, i)
+            if ms == i {
+                for k in mstart..mend {
+                    p1.push_byte(b[k])
+                }
+                i = me
+                continue
+            }
+        }
+        if b[i] == 95 && i + 6 < blen && b[i + 1] == 80 && b[i + 2] == 97 && b[i + 3] == 116 && b[i + 4] == 99 && b[i + 5] == 104 && is_ascii_digit(b[i + 6]) {
+            let d = i + 6
+            while d < blen && is_ascii_digit(b[d]) {
+                d += 1
+            }
+            i = d
+            continue
+        }
+        p1.push_byte(b[i])
+        i += 1
+    }
+    // Pass 2: replace \b0x[0-9A-Fa-f]+\b -> 0x#, \b\d+\b -> #, collapse whitespace, trim, lowercase, cap 240 chars
+    let v1 = p1.view_of()
+    let vlen = v1.len()
+    let out = std.bytes.Bytes.with_capacity(if vlen < 256 { vlen } else { 256 })
+    let j: u64 = 0
+    let in_space = true // true at start to trim leading whitespace
+    while j < vlen {
+        let c = v1[j]
+        if is_space_byte(c) {
+            if !in_space && out.len() > 0 {
+                out.push_byte(32)
+            }
+            in_space = true
+            j += 1
+            continue
+        }
+        in_space = false
+        let left_bound = j == 0 || !is_word_byte(v1[j - 1])
+        if left_bound && c == 48 && j + 2 < vlen && v1[j + 1] == 120 && is_ascii_hex(v1[j + 2]) {
+            let k = j + 2
+            while k < vlen && is_ascii_hex(v1[k]) {
+                k += 1
+            }
+            if k >= vlen || !is_word_byte(v1[k]) {
+                out.push_str("0x#")
+                j = k
+                continue
+            }
+        }
+        if left_bound && is_ascii_digit(c) {
+            let k = j
+            while k < vlen && is_ascii_digit(v1[k]) {
+                k += 1
+            }
+            if k >= vlen || !is_word_byte(v1[k]) {
+                out.push_byte(35) // '#'
+                j = k
+                continue
+            }
+        }
+        out.push_byte(to_lower_ascii(c))
+        j += 1
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "" }
+    let trimmed = s.trim()
+    if trimmed.len() > 240 {
+        let cut = trimmed.floor_char_boundary(240)
+        trimmed[0..cut].clone()
+    } else {
+        trimmed
+    }
+}
+
+pub fn redact_text(text: str, userprofile: str) -> str {
+    // 1. Replace userprofile (case-insensitive) if non-empty
+    let cur = if userprofile.len() > 0 {
+        let hb = std.bytes.of_str(text)
+        let nb_raw = std.bytes.of_str(userprofile)
+        let nb = std.bytes.Bytes.with_capacity(nb_raw.len())
+        for k in 0..nb_raw.len() {
+            nb.push_byte(to_lower_ascii(nb_raw[k]))
+        }
+        let nview = nb.view_of()
+        let out = std.bytes.Bytes.with_capacity(hb.len())
+        let pos: u64 = 0
+        while pos < hb.len() {
+            let idx = find_ci_from(hb, nview, pos)
+            if idx == std.u64.MAX {
+                for k in pos..hb.len() { out.push_byte(hb[k]) }
+                break
+            }
+            for k in pos..idx { out.push_byte(hb[k]) }
+            out.push_str("%USERPROFILE%")
+            pos = idx + nview.len()
+        }
+        out.to_str() catch { std.Malformed { .. } => text.clone() }
+    } else {
+        text.clone()
+    }
+
+    // 2. Single pass for Windows C:\Users\..., /home/..., 17-digit SteamID, IPv4, email
+    let b = std.bytes.of_str(cur)
+    let n = b.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        // [A-Za-z]:\Users\[^\\\s]+ (case-insensitive)
+        if is_ascii_alpha(b[i]) && i + 9 < n && b[i + 1] == 58 && b[i + 2] == 92 && to_lower_ascii(b[i + 3]) == 117 && to_lower_ascii(b[i + 4]) == 115 && to_lower_ascii(b[i + 5]) == 101 && to_lower_ascii(b[i + 6]) == 114 && to_lower_ascii(b[i + 7]) == 115 && b[i + 8] == 92 && b[i + 9] != 92 && !is_space_byte(b[i + 9]) {
+            let k = i + 9
+            while k < n && b[k] != 92 && !is_space_byte(b[k]) {
+                k += 1
+            }
+            out.push_str("%USERPROFILE%")
+            i = k
+            continue
+        }
+        // /home/[^/\s]+
+        if b[i] == 47 && i + 6 < n && b[i + 1] == 104 && b[i + 2] == 111 && b[i + 3] == 109 && b[i + 4] == 101 && b[i + 5] == 47 && b[i + 6] != 47 && !is_space_byte(b[i + 6]) {
+            let k = i + 6
+            while k < n && b[k] != 47 && !is_space_byte(b[k]) {
+                k += 1
+            }
+            out.push_str("$$HOME")
+            i = k
+            continue
+        }
+        let left_bound = i == 0 || !is_word_byte(b[i - 1])
+        // \b\d{17}\b
+        if left_bound && is_ascii_digit(b[i]) {
+            let d = i
+            while d < n && is_ascii_digit(b[d]) {
+                d += 1
+            }
+            if d - i == 17 && (d >= n || !is_word_byte(b[d])) {
+                out.push_str("<steamid>")
+                i = d
+                continue
+            }
+            // \b(?:\d{1,3}\.){3}\d{1,3}\b
+            if d - i >= 1 && d - i <= 3 && d < n && b[d] == 46 {
+                let p = d + 1
+                let octets: u64 = 1
+                let ip_ok = true
+                while octets < 4 {
+                    let ostart = p
+                    while p < n && is_ascii_digit(b[p]) {
+                        p += 1
+                    }
+                    let olen = p - ostart
+                    if olen < 1 || olen > 3 {
+                        ip_ok = false
+                        break
+                    }
+                    octets += 1
+                    if octets < 4 {
+                        if p >= n || b[p] != 46 {
+                            ip_ok = false
+                            break
+                        }
+                        p += 1
+                    }
+                }
+                if ip_ok && (p >= n || !is_word_byte(b[p])) {
+                    out.push_str("<ip>")
+                    i = p
+                    continue
+                }
+            }
+        }
+        // \b[\w.+-]+@[\w-]+\.[\w.-]+\b
+        if left_bound && is_word_byte(b[i]) {
+            let k = i
+            while k < n && is_email_local_byte(b[k]) {
+                k += 1
+            }
+            if k < n && b[k] == 64 { // '@'
+                let h = k + 1
+                let hstart = h
+                while h < n && is_email_host_byte(b[h]) {
+                    h += 1
+                }
+                if h > hstart && h < n && b[h] == 46 { // '.'
+                    let t = h + 1
+                    let tstart = t
+                    while t < n && is_email_tld_byte(b[t]) {
+                        t += 1
+                    }
+                    // backtrack trailing non-word chars (like trailing '.' or '-') for \b
+                    while t > tstart && !is_word_byte(b[t - 1]) {
+                        t -= 1
+                    }
+                    if t > tstart && (t >= n || !is_word_byte(b[t])) {
+                        out.push_str("<email>")
+                        i = t
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => cur }
+}
+
+@overflow(wrap)
+priv fn fnv1a_slice(b: [u8], start: u64, end: u64) -> u64 {
+    let h: u64 = 14695981039346656037
+    let i = start
+    while i < end {
+        h = (h ^ b[i].to_u64()) * 1099511628211
+        i += 1
+    }
+    h
+}
+
+priv fn bytes_slice_to_str(b: [u8], start: u64, end: u64) -> str {
+    if start >= end { return "" }
+    std.text.from_utf8_slice(b[start..end]) catch { std.Malformed { .. } => "" }
+}
+
+@derive(std.Json)
+pub struct AnalyzeLogRequest {
+    pub path: str
+    pub harmony_path: str
+    pub context: u64
+    pub max_hits: u64
+    pub redact: bool
+    pub phase: str
+    pub kind: str
+    pub query: str
+    pub include_context: bool
+    pub since: str
+    pub userprofile: str
+}
+
+@derive(std.Json)
+pub struct LogHit {
+    pub line: u64
+    pub kinds: Vec<str>
+    pub phase: str
+    pub text: str
+    pub source: str
+    pub context: Option<Vec<str>>
+    pub harmony_methods: Option<Vec<str>>
+}
+
+@derive(std.Json)
+pub struct LogStorm {
+    pub line: u64
+    pub text: str
+    pub repeats: u64
+    pub kinds: Vec<str>
+    pub phase: str
+    pub signature: str
+    pub source: str
+    pub harmony_methods: Option<Vec<str>>
+}
+
+priv struct SingleScanResult {
+    hits: Vec<LogHit>
+    collapsed: u64
+    storms: Vec<LogStorm>
+    truncated: bool
+    n_lines: u64
+    counts: Map<str, u64>
+    phases: Map<str, u64>
+}
+
+priv fn strip_bounds(b: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let s = lo
+    let e = hi
+    while s < e && is_space_byte(b[s]) { s += 1 }
+    while e > s && is_space_byte(b[e - 1]) { e -= 1 }
+    (s, e)
+}
+
+priv fn rstrip_cr(b: [u8], lo: u64, hi: u64) -> u64 {
+    let e = hi
+    while e > lo && b[e - 1] == 13 { e -= 1 }
+    e
+}
+
+priv fn rfind_bytes(hay: [u8], needle: [u8]) -> u64 {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0 || nlen > hlen {
+        return std.u64.MAX
+    }
+    let i = hlen - nlen
+    loop {
+        let ok = true
+        let j: u64 = 0
+        while j < nlen {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    std.u64.MAX
+}
+
+priv fn scan_single_log(
+    raw: [u8],
+    start_off: u64,
+    line_offset: u64,
+    source: str,
+    context: u64,
+    max_hits: u64,
+    phase_filter: str,
+    kind_filter: str,
+    query_lower: [u8],
+    include_context: bool
+) -> SingleScanResult {
+    let total_len = raw.len()
+    if start_off >= total_len {
+        return SingleScanResult {
+            hits: [], collapsed: 0, storms: [], truncated: false,
+            n_lines: 0, counts: Map.new(), phases: Map.new()
+        }
+    }
+
+    // Pass 1: find all '\n' line boundaries, compute stripped hash counts, and collect candidate lines.
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let strip_starts: Vec<u64> = []
+    let strip_ends: Vec<u64> = []
+    let strip_hashes: Vec<u64> = []
+    let hash_counts: Map<u64, u64> = Map.new()
+    let candidate_indices: Vec<u64> = []
+
+    let pos = start_off
+    let idx: u64 = 0
+    while pos <= total_len {
+        let nl = pos
+        while nl < total_len && raw[nl] != 10 {
+            nl += 1
+        }
+        // Match Python split("\n") + pop trailing ""
+        if pos == total_len && nl == total_len {
+            break
+        }
+        let cr_end = rstrip_cr(raw, pos, nl)
+        let (ss, se) = strip_bounds(raw, pos, cr_end)
+        line_starts.push(pos)
+        line_ends.push(cr_end)
+        strip_starts.push(ss)
+        strip_ends.push(se)
+        if se > ss {
+            let h = fnv1a_slice(raw, ss, se)
+            strip_hashes.push(h)
+            let prev = hash_counts.lookup(h) ?? 0
+            hash_counts.insert(h, prev + 1)
+            if may_trigger_bytes(raw[ss..se]) {
+                candidate_indices.push(idx)
+            }
+        } else {
+            strip_hashes.push(0)
+        }
+        idx += 1
+        if nl >= total_len {
+            break
+        }
+        pos = nl + 1
+    }
+
+    let n_lines = line_starts.len()
+    if n_lines == 0 {
+        return SingleScanResult {
+            hits: [], collapsed: 0, storms: [], truncated: false,
+            n_lines: 0, counts: Map.new(), phases: Map.new()
+        }
+    }
+
+    // Build exact string counts ONLY for candidate lines and lines in hash buckets with count >= 25.
+    let interesting_hashes: Set<u64> = Set.new()
+    for ci in 0..candidate_indices.len() {
+        let li = candidate_indices[ci]
+        let _ = interesting_hashes.insert(strip_hashes[li])
+    }
+    hash_counts.for_each { h, cnt =>
+        if cnt >= 25 {
+            let _ = interesting_hashes.insert(h)
+        }
+    }
+
+    let exact_counts: Map<str, u64> = Map.new()
+    let first_line_map: Map<str, u64> = Map.new()
+    for i in 0..n_lines {
+        let ss = strip_starts[i]
+        let se = strip_ends[i]
+        if se > ss && interesting_hashes.contains(strip_hashes[i]) {
+            let s = bytes_slice_to_str(raw, ss, se)
+            let prev = exact_counts.lookup(s) ?? 0
+            if prev == 0 {
+                first_line_map.insert(s.clone(), i + 1)
+            }
+            exact_counts.insert(move s, prev + 1)
+        }
+    }
+
+    let kinds_cache: Map<str, Vec<str>> = Map.new()
+    let hits: Vec<LogHit> = []
+    let collapsed: u64 = 0
+    let truncated = false
+    let has_last_hit = false
+    let last_hit_text = ""
+    let kind_totals: Map<str, u64> = Map.new()
+    let phase_totals: Map<str, u64> = Map.new()
+    let counted_unique: Set<str> = Set.new()
+
+    for ci in 0..candidate_indices.len() {
+        let i = candidate_indices[ci]
+        let ss = strip_starts[i]
+        let se = strip_ends[i]
+        if se <= ss { continue }
+        if query_lower.len() > 0 && find_ci_from(raw[ss..se], query_lower, 0) == std.u64.MAX {
+            continue
+        }
+        let text = bytes_slice_to_str(raw, ss, se)
+        let kinds = match kinds_cache.lookup(text) {
+            .Some(k) => k
+            .None => {
+                let k = classify_kinds(text)
+                kinds_cache.insert(text.clone(), k.clone())
+                k
+            }
+        }
+        if kinds.len() == 0 { continue }
+        let phase = phase_for_kinds(kinds)
+        if phase_filter.len() > 0 && phase != phase_filter { continue }
+        if kind_filter.len() > 0 && !kinds.contains(kind_filter) { continue }
+
+        let freq = exact_counts.lookup(text) ?? 1
+        if !counted_unique.contains(text) {
+            counted_unique.insert(text.clone())
+            for ki in 0..kinds.len() {
+                let k = kinds[ki]
+                let prev = kind_totals.lookup(k) ?? 0
+                kind_totals.insert(k.clone(), prev + freq)
+            }
+            let pprev = phase_totals.lookup(phase) ?? 0
+            phase_totals.insert(phase.clone(), pprev + freq)
+        }
+
+        if freq > 1 && has_last_hit && last_hit_text == text {
+            collapsed += 1
+            continue
+        }
+        if hits.len() >= max_hits {
+            truncated = true
+            continue
+        }
+        has_last_hit = true
+        last_hit_text = text.clone()
+
+        let methods = demangle_methods(text)
+        let hm_opt: Option<Vec<str>> = if methods.len() > 0 { .Some(move methods) } else { .None }
+        let ctx_opt: Option<Vec<str>> = if include_context {
+            let lo = if i >= context { i - context } else { 0 }
+            let hi = if i + context + 1 < n_lines { i + context + 1 } else { n_lines }
+            let ctx_lines: Vec<str> = []
+            for k in lo..hi {
+                ctx_lines.push(bytes_slice_to_str(raw, line_starts[k], line_ends[k]))
+            }
+            .Some(move ctx_lines)
+        } else {
+            .None
+        }
+        hits.push(LogHit {
+            line: i + 1 + line_offset,
+            kinds: move kinds,
+            phase: move phase,
+            text: move text,
+            source: source.clone(),
+            context: move ctx_opt,
+            harmony_methods: move hm_opt,
+        })
+    }
+
+    // Storms: any unique stripped line with count >= 25 that matches kinds or duplicate_stack_ref
+    let storms: Vec<LogStorm> = []
+    exact_counts.for_each { text, n =>
+        if n >= 25 {
+            let tb = std.bytes.of_str(text)
+            let q_ok = query_lower.len() == 0 || find_ci_from(tb, query_lower, 0) != std.u64.MAX
+            if q_ok {
+                let kinds = match kinds_cache.lookup(text) {
+                    .Some(k) => k
+                    .None => {
+                        let k = classify_kinds(text)
+                        kinds_cache.insert(text.clone(), k.clone())
+                        k
+                    }
+                }
+                if kinds.len() > 0 || has_dup_ref(tb) {
+                    let phase = if kinds.len() > 0 { phase_for_kinds(kinds) } else { "duplicate_stack_ref" }
+                    let p_ok = phase_filter.len() == 0 || phase == phase_filter
+                    let k_ok = kind_filter.len() == 0 || kinds.contains(kind_filter) || (kinds.len() == 0 && kind_filter == "duplicate_stack_ref")
+                    if p_ok && k_ok {
+                        if !counted_unique.contains(text) {
+                            counted_unique.insert(text.clone())
+                            if kinds.len() > 0 {
+                                for ki in 0..kinds.len() {
+                                    let k = kinds[ki]
+                                    let prev = kind_totals.lookup(k) ?? 0
+                                    kind_totals.insert(k.clone(), prev + n)
+                                }
+                            } else {
+                                let prev = kind_totals.lookup("duplicate_stack_ref") ?? 0
+                                kind_totals.insert("duplicate_stack_ref", prev + n)
+                            }
+                            let pprev = phase_totals.lookup(phase) ?? 0
+                            phase_totals.insert(phase.clone(), pprev + n)
+                        }
+                        let methods = demangle_methods(text)
+                        let hm_opt: Option<Vec<str>> = if methods.len() > 0 { .Some(move methods) } else { .None }
+                        let first_ln = first_line_map.lookup(text) ?? 1
+                        storms.push(LogStorm {
+                            line: first_ln + line_offset,
+                            text: text.clone(),
+                            repeats: n,
+                            kinds: move kinds,
+                            phase: move phase,
+                            signature: storm_signature(text),
+                            source: source.clone(),
+                            harmony_methods: move hm_opt,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    storms.sort_by { a, b =>
+        if a.repeats > b.repeats {
+            .Less
+        } else if a.repeats < b.repeats {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    SingleScanResult {
+        hits: move hits,
+        collapsed: collapsed,
+        storms: move storms,
+        truncated: truncated,
+        n_lines: n_lines,
+        counts: move kind_totals,
+        phases: move phase_totals,
+    }
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: false, escape_non_ascii: false })
+}
+
+priv fn push_str_vec(mut out: std.bytes.Bytes, v: Vec<str>) {
+    out.push_byte(91) // '['
+    for i in 0..v.len() {
+        if i > 0 { out.push_byte(44) }
+        push_json_str(mut out, v[i])
+    }
+    out.push_byte(93) // ']'
+}
+
+priv fn push_u64_map(mut out: std.bytes.Bytes, m: Map<str, u64>) {
+    out.push_byte(123) // '{'
+    let first = true
+    m.for_each { k, v =>
+        if !first { out.push_byte(44) }
+        first = false
+        push_json_str(mut out, k)
+        out.push_byte(58)
+        out.push_u64(v)
+    }
+    out.push_byte(125) // '}'
+}
+
+priv fn basename_of(p: str) -> str {
+    let b = std.bytes.of_str(p)
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == 47 || b[i] == 92 {
+            return p[(i + 1)..b.len()].clone()
+        }
+    }
+    p.clone()
+}
+
+// The log and search engines know ASCII only: case folding, word boundaries and strip() differ beyond it, and a
+// missed boundary could leave an e-mail address unredacted. Such input is Python's to read.
+priv fn require_ascii(b: [u8]) fails { std.Malformed } {
+    for i in 0..b.len() {
+        if b[i] >= 128 || (b[i] >= 28 && b[i] <= 31) { fail std.Malformed { at: i } }
+    }
+}
+
+pub fn analyze_log_json(req_bytes: [u8]) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    require_ascii(req_bytes)? // the path and the `since` marker are echoed, redacted, in the notes
+    let req_str = std.text.from_utf8_slice(req_bytes)?
+    let req = std.json.decode<AnalyzeLogRequest>(req_str)?
+
+    let raw_player = std.sys.Fs.read(req.path)?
+    let pview = raw_player.view_of()
+    require_ascii(pview)?
+
+    // Handle `since` marker
+    let start_off: u64 = 0
+    let p_offset: u64 = 0
+    let has_since = req.since.len() > 0
+    let since_found = false
+    if has_since {
+        let sb = std.bytes.of_str(req.since)
+        let idx = rfind_bytes(pview, sb)
+        if idx != std.u64.MAX {
+            since_found = true
+            let nl_pos: u64 = std.u64.MAX
+            for k in 0..idx {
+                if pview[k] == 10 {
+                    p_offset += 1
+                    nl_pos = k
+                }
+            }
+            start_off = if nl_pos != std.u64.MAX { nl_pos + 1 } else { 0 }
+        }
+    }
+
+    let q_trim = req.query.trim()
+    let q_low_bytes = std.bytes.Bytes.with_capacity(q_trim.len())
+    let qb = std.bytes.of_str(q_trim)
+    for k in 0..qb.len() {
+        q_low_bytes.push_byte(to_lower_ascii(qb[k]))
+    }
+    let q_low_view = q_low_bytes.view_of()
+
+    let p_source = basename_of(req.path)
+    let pres = scan_single_log(
+        pview, start_off, p_offset, p_source,
+        req.context, req.max_hits, req.phase, req.kind, q_low_view, req.include_context
+    )
+
+    let hits = pres.hits
+    let collapsed = pres.collapsed
+    let storms = pres.storms
+    let truncated = pres.truncated
+    let n_lines = pres.n_lines
+    let counts = pres.counts
+    let phases = pres.phases
+    let h_lines: u64 = 0
+    let has_harmony = req.harmony_path.len() > 0
+
+    if has_harmony {
+        let raw_h = std.sys.Fs.read(req.harmony_path)?
+        require_ascii(raw_h.view_of())?
+        let h_source = basename_of(req.harmony_path)
+        let hres = scan_single_log(
+            raw_h.view_of(), 0, 0, h_source,
+            req.context, req.max_hits, req.phase, req.kind, q_low_view, req.include_context
+        )
+        h_lines = hres.n_lines
+        collapsed += hres.collapsed
+        if hres.truncated { truncated = true }
+        for i in 0..hres.hits.len() {
+            hits.push(hres.hits[i].clone())
+        }
+        for i in 0..hres.storms.len() {
+            storms.push(hres.storms[i].clone())
+        }
+        storms.sort_by { a, b =>
+            if a.repeats > b.repeats { .Less } else if a.repeats < b.repeats { .Greater } else { .Equal }
+        }
+        hres.counts.for_each { k, v =>
+            let prev = counts.lookup(k) ?? 0
+            counts.insert(k.clone(), prev + v)
+        }
+        hres.phases.for_each { k, v =>
+            let prev = phases.lookup(k) ?? 0
+            phases.insert(k.clone(), prev + v)
+        }
+    }
+
+    let notes: Vec<str> = []
+    if has_since && !since_found {
+        notes.push("Marker '${req.since}' was not found; analyzed full log.")
+    }
+    if storms.len() > 0 {
+        notes.push("Storm lines repeat identically; the FIRST block in the log holds the original stack.")
+    }
+    if has_harmony {
+        notes.push("Harmony 3 writes harmony.log.txt beside Player.log; wrapper frames are de-mangled to the patched method.")
+    }
+
+    let file_out = if req.redact { redact_text(req.path, req.userprofile) } else { req.path.clone() }
+    let hlog_out = if has_harmony {
+        if req.redact { redact_text(req.harmony_path, req.userprofile) } else { req.harmony_path.clone() }
+    } else {
+        ""
+    }
+    let notes_out: Vec<str> = []
+    for i in 0..notes.len() {
+        if req.redact {
+            notes_out.push(redact_text(notes[i], req.userprofile))
+        } else {
+            notes_out.push(notes[i].clone())
+        }
+    }
+
+    // Serialize exact JSON shape matching logs.py
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\"ok\":true,\"file\":")
+    push_json_str(mut out, file_out)
+    out.push_str(",\"harmony_log\":")
+    if has_harmony {
+        push_json_str(mut out, hlog_out)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"lines\":")
+    out.push_u64(n_lines)
+    out.push_str(",\"harmony_lines\":")
+    out.push_u64(h_lines)
+    out.push_str(",\"hits\":[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte(44) }
+        let h = hits[i]
+        let htxt = if req.redact { redact_text(h.text, req.userprofile) } else { h.text.clone() }
+        out.push_str("{\"line\":")
+        out.push_u64(h.line)
+        out.push_str(",\"kinds\":")
+        push_str_vec(mut out, h.kinds)
+        out.push_str(",\"phase\":")
+        push_json_str(mut out, h.phase)
+        out.push_str(",\"text\":")
+        push_json_str(mut out, htxt)
+        out.push_str(",\"source\":")
+        push_json_str(mut out, h.source)
+        if h.context is .Some(ctx) {
+            out.push_str(",\"context\":[")
+            for k in 0..ctx.len() {
+                if k > 0 { out.push_byte(44) }
+                let cl = if req.redact { redact_text(ctx[k], req.userprofile) } else { ctx[k].clone() }
+                push_json_str(mut out, cl)
+            }
+            out.push_byte(93)
+        }
+        if h.harmony_methods is .Some(hm) {
+            out.push_str(",\"harmony_methods\":")
+            push_str_vec(mut out, hm)
+        }
+        out.push_byte(125)
+    }
+    out.push_str("],\"counts\":")
+    push_u64_map(mut out, counts)
+    out.push_str(",\"phases\":")
+    push_u64_map(mut out, phases)
+    out.push_str(",\"storms\":[")
+    for i in 0..storms.len() {
+        if i > 0 { out.push_byte(44) }
+        let st = storms[i]
+        let stxt = if req.redact { redact_text(st.text, req.userprofile) } else { st.text.clone() }
+        let ssig = if req.redact { storm_signature(stxt) } else { st.signature.clone() }
+        out.push_str("{\"line\":")
+        out.push_u64(st.line)
+        out.push_str(",\"text\":")
+        push_json_str(mut out, stxt)
+        out.push_str(",\"repeats\":")
+        out.push_u64(st.repeats)
+        out.push_str(",\"kinds\":")
+        push_str_vec(mut out, st.kinds)
+        out.push_str(",\"phase\":")
+        push_json_str(mut out, st.phase)
+        out.push_str(",\"signature\":")
+        push_json_str(mut out, ssig)
+        out.push_str(",\"source\":")
+        push_json_str(mut out, st.source)
+        if st.harmony_methods is .Some(hm) {
+            out.push_str(",\"harmony_methods\":")
+            push_str_vec(mut out, hm)
+        }
+        out.push_byte(125)
+    }
+    out.push_str("],\"duplicate_lines_collapsed\":")
+    out.push_u64(collapsed)
+    out.push_str(",\"truncated\":")
+    out.push_str(if truncated { "true" } else { "false" })
+    out.push_str(",\"redacted\":")
+    out.push_str(if req.redact { "true" } else { "false" })
+    out.push_str(",\"notes\":")
+    push_str_vec(mut out, notes_out)
+    if has_since {
+        out.push_str(",\"since_found\":")
+        out.push_str(if since_found { "true" } else { "false" })
+    }
+    out.push_byte(125)
+    out
+}

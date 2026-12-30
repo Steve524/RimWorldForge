@@ -7,3 +7,9 @@ build/
 dist/
 *.egg-info/
 $LOCALAPPDATA/
+src/rwforge/_native/*.dll
+src/rwforge/_native/*.so
+src/rwforge/_native/*.dylib
+src/rwforge/_native/*.lib
+src/rwforge/_native/*.exp
+src/rwforge/_native/*.pdb

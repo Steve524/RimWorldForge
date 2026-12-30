@@ -617,11 +617,14 @@ class PropertyAndInvariantTests(unittest.TestCase):
                     live.write_text(json.dumps(old), encoding="utf-8")
 
             parsed: list[Path] = []
-            real_read = indexer._read_defs
+            real_parse = indexer._parse_files
 
-            def spy(path: Path, pack: str):
-                parsed.append(path)
-                return real_read(path, pack)
+            def spy(work: list):
+                parsed.extend(path for path, _ in work)
+                return real_parse(work)
+
+            def body_of(index: Path) -> bytes:
+                return index.read_bytes().rpartition(indexer._SEAL_KEY)[0]  # each engine has its own seal
 
             for _ in range(60):
                 write(new_path(), body())
@@ -630,7 +633,7 @@ class PropertyAndInvariantTests(unittest.TestCase):
             # Every file here was written moments ago, so switch the "still being edited" guard off.
             with unittest.mock.patch.dict(os.environ, env), \
                     unittest.mock.patch.object(indexer, "_MTIME_SETTLE_NS", -(10**15)), \
-                    unittest.mock.patch.object(indexer, "_read_defs", spy):
+                    unittest.mock.patch.object(indexer, "_parse_files", spy):
                 for step in range(80):
                     for _ in range(rng.randint(0, 3)):
                         edit()
@@ -640,10 +643,11 @@ class PropertyAndInvariantTests(unittest.TestCase):
                     build_index(root, output=live, **args)
                     reused -= len(parsed)
                     parsed.clear()
-                    build_index(root, output=fresh, **args)
+                    with unittest.mock.patch.dict(os.environ, {"RWFORGE_NO_NATIVE": "1"}):
+                        build_index(root, output=fresh, **args)  # also checks Blood against Python
                     reused += len(parsed)
                     full += len(parsed)
-                    self.assertEqual(live.read_bytes(), fresh.read_bytes(), f"step {step}")
+                    self.assertEqual(body_of(live), body_of(fresh), f"step {step}")
             self.assertGreater(reused, full // 2)  # the incremental path really ran
 
     def test_index_rereads_file_edited_right_after_a_build(self):
@@ -717,6 +721,224 @@ class PropertyAndInvariantTests(unittest.TestCase):
             res = scan_mods(root)
             har = next(f for f in res["frameworks"] if f["name"] == "Humanoid Alien Races")
             self.assertTrue(har["installed"])
+
+    def test_prop_search_limit_independence_and_sort_order(self):
+        """Invariant: search_index_with_total total is limit-independent and results are strictly sorted."""
+        from rwforge.indexer import search_index_with_total
+
+        rng = random.Random(201)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            defs = root / "Data" / "Core" / "Defs"
+            defs.mkdir(parents=True)
+            def_types = ["ThingDef", "HediffDef", "RecipeDef", "StatDef"]
+            words = ["Plasma", "Steel", "Laser", "Rifle", "Armor", "Shield", "Mech", "Bio"]
+            lines = ["<Defs>"]
+            for i in range(60):
+                dt = rng.choice(def_types)
+                w1, w2 = rng.choice(words), rng.choice(words)
+                dn = f"{w1}{w2}_{i}"
+                lb = f"{w1.lower()} {w2.lower()} mk{i}"
+                cls = f"RimWorld.Comp{w1}"
+                lines.append(
+                    f"<{dt}><defName>{dn}</defName><label>{lb}</label>"
+                    f"<compClass>{cls}</compClass></{dt}>"
+                )
+            lines.append("</Defs>")
+            (defs / "Gen.xml").write_text("\n".join(lines), encoding="utf-8")
+            idx = Path(td) / "idx.json"
+            build_index(root, include_mods=[], output=idx)
+
+            queries = [
+                "plasma",
+                "steel rifle",
+                "plasma|shield",
+                "CompMech",
+                "LaserArmor",
+                "mk1",
+            ]
+            for q in queries:
+                for dt in (None, "ThingDef", "RecipeDef"):
+                    full, tot_full = search_index_with_total(q, def_type=dt, index_path=idx, limit=100, compact=True)
+                    small, tot_small = search_index_with_total(q, def_type=dt, index_path=idx, limit=3, compact=True)
+                    self.assertEqual(tot_full, tot_small)
+                    self.assertEqual(small, full[:3])
+                    keys = [(-r["score"], r.get("def_name") or r.get("xml_name") or "") for r in full]
+                    self.assertEqual(keys, sorted(keys))
+
+    def test_prop_log_analyzer_invariants_across_random_logs(self):
+        """Invariant: storm ordering, repeat thresholds, line bounds, and redaction hold on random logs."""
+        rng = random.Random(202)
+        with tempfile.TemporaryDirectory() as td:
+            for trial in range(10):
+                lines = []
+                n_storm = rng.randint(25, 35)
+                storm_line = f"NullReferenceException: boom_{trial} at C:\\Users\\Alice\\file.cs:42"
+                for _ in range(n_storm):
+                    lines.append(storm_line)
+                for j in range(40):
+                    kind_pick = rng.randint(0, 4)
+                    if kind_pick == 0:
+                        lines.append(f"XML error: bad node {j}")
+                    elif kind_pick == 1:
+                        lines.append(f"Could not load texture Things/Missing_{j}")
+                    elif kind_pick == 2:
+                        lines.append(f"at (wrapper dynamic-method) Verse.A:Verse.A.Tick_Patch{j % 5} ()")
+                    else:
+                        lines.append(f"normal info line {j} ok")
+                rng.shuffle(lines)
+                log_path = Path(td) / f"Player_{trial}.log"
+                sep = "\r\n" if trial % 2 == 0 else "\n"
+                log_path.write_bytes((sep.join(lines) + sep).encode("utf-8"))
+                res = analyze_log(log_path, context=1, max_hits=50, redact=True)
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["lines"], len(lines))
+                self.assertGreaterEqual(len(res["storms"]), 1)
+                for st in res["storms"]:
+                    self.assertGreaterEqual(st["repeats"], 25)
+                    self.assertGreaterEqual(st["line"], 1)
+                    self.assertLessEqual(st["line"], res["lines"])
+                    self.assertNotIn("Alice", st["text"])
+                repeats = [st["repeats"] for st in res["storms"]]
+                self.assertEqual(repeats, sorted(repeats, reverse=True))
+                for hit in res["hits"]:
+                    self.assertGreaterEqual(hit["line"], 1)
+                    self.assertLessEqual(hit["line"], res["lines"])
+                    self.assertNotIn("Alice", hit["text"])
+
+    def test_prop_xml_indexer_handles_entities_comments_cdata_and_rejects_malformed(self):
+        """Invariant: XML indexer decodes entities, skips comments/CDATA tags, and reports malformed XML."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            defs = root / "Data" / "Core" / "Defs"
+            defs.mkdir(parents=True)
+            (defs / "Valid.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                "<Defs>\n"
+                "  <!-- <ThingDef><defName>CommentedOut</defName></ThingDef> -->\n"
+                '  <ThingDef Name="Base_A&amp;B" Abstract="true" MayRequire="ludeon.rimworld.biotech">\n'
+                "    <defName>Item_Alpha</defName>\n"
+                "    <label>rock &amp; roll &lt;1&gt;</label>\n"
+                "    <description><![CDATA[<fakeTag>ignored</fakeTag>]]></description>\n"
+                '    <graphicData><texPath>Things/Item/Alpha</texPath><empty/></graphicData>\n'
+                '    <comps><li Class="CompProperties_Test"><compClass>Verse.CompTest</compClass></li></comps>\n'
+                "  </ThingDef>\n"
+                "</Defs>\n",
+                encoding="utf-8",
+            )
+            (defs / "Broken.xml").write_text("<Defs><ThingDef><defName>Unclosed</Defs>", encoding="utf-8")
+            idx = Path(td) / "idx.json"
+            res = build_index(root, include_mods=[], output=idx)
+            self.assertEqual(res["records"], 1)
+            self.assertEqual(res["parse_errors"], 1)
+            data = json.loads(idx.read_text(encoding="utf-8"))
+            rec = data["records"][0]
+            self.assertEqual(rec["def_name"], "Item_Alpha")
+            self.assertEqual(rec["xml_name"], "Base_A&B")
+            self.assertEqual(rec["label"], "rock & roll <1>")
+            self.assertTrue(rec["abstract"])
+            self.assertEqual(rec["may_require"], "ludeon.rimworld.biotech")
+            self.assertEqual(rec["xml_tag_count"], 10)
+            self.assertEqual(rec["classes"], ["CompProperties_Test", "Verse.CompTest"])
+            self.assertEqual(data["tex_paths"], ["Things/Item/Alpha"])
+
+    def test_invariant_native_blood_matches_python_exactly(self):
+        """Invariant: when the Blood cdylib is present, build_index, search_index, and analyze_log match pure Python exactly."""
+        from rwforge.indexer import clear_index_cache, search_index_with_total
+        from rwforge.native import get_native_lib
+
+        if get_native_lib() is None:
+            self.skipTest("rwforge_native cdylib not built in this environment")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            root = tmp / "RimWorld"
+            core = root / "Data" / "Core" / "Defs"
+            bio = root / "Data" / "Biotech" / "Defs"
+            core.mkdir(parents=True)
+            bio.mkdir(parents=True)
+            (root / "Version.txt").write_text("1.6.4409\n", encoding="utf-8")
+            (core / "Weapons.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>\n'
+                "<Defs>\n"
+                '  <ThingDef Name="BaseMakeableGun" Abstract="True"><thingClass>Verse.ThingWithComps</thingClass></ThingDef>\n'
+                '  <ThingDef ParentName="BaseMakeableGun"><defName>Gun_PlasmaRifle</defName><label>plasma &amp; rifle</label>'
+                "<graphicData><texPath>Things/Item/Plasma</texPath></graphicData>"
+                '<comps><li Class="CompProperties_Quality"><compClass>RimWorld.CompQuality</compClass></li></comps>'
+                "</ThingDef>\n"
+                "  <StatDef><defName>MarketValue</defName><label>market value</label></StatDef>\n"
+                "</Defs>\n",
+                encoding="utf-8",
+            )
+            (bio / "Stats.xml").write_text(
+                "<Defs><StatDef><defName>MechBandwidth</defName><label>mech bandwidth</label></StatDef></Defs>",
+                encoding="utf-8",
+            )
+            (bio / "Bad.xml").write_text("<Defs><ThingDef><defName>Unclosed</Defs>", encoding="utf-8")
+
+            idx_native = tmp / "idx_native.json"
+            idx_py = tmp / "idx_py.json"
+            r_nat = build_index(root, include_mods=[], output=idx_native)
+            old_env = os.environ.get("RWFORGE_NO_NATIVE")
+            try:
+                os.environ["RWFORGE_NO_NATIVE"] = "1"
+                r_py = build_index(root, include_mods=[], output=idx_py)
+            finally:
+                if old_env is None:
+                    os.environ.pop("RWFORGE_NO_NATIVE", None)
+                else:
+                    os.environ["RWFORGE_NO_NATIVE"] = old_env
+
+            self.assertEqual(r_nat["records"], r_py["records"])
+            self.assertEqual(r_nat["parse_errors"], r_py["parse_errors"])
+            d_nat = json.loads(idx_native.read_text(encoding="utf-8"))
+            d_py = json.loads(idx_py.read_text(encoding="utf-8"))
+            self.assertEqual(d_nat["records"], d_py["records"])
+            self.assertEqual(d_nat["tex_paths"], d_py["tex_paths"])
+            self.assertEqual(d_nat["dlc_stats"], d_py["dlc_stats"])
+
+            # Search parity across compact=True and compact=False
+            for q, dt, sp in [
+                ("plasma rifle", None, None),
+                ("BaseMakeableGun", None, None),
+                ("CompQuality", None, None),
+                ("plasma|bandwidth", None, None),
+                ("bandwidth", "StatDef", "Biotech"),
+            ]:
+                for compact in (True, False):
+                    clear_index_cache()
+                    nat_hits, nat_tot = search_index_with_total(q, def_type=dt, source_pack=sp, index_path=idx_native, limit=10, compact=compact)
+                    try:
+                        os.environ["RWFORGE_NO_NATIVE"] = "1"
+                        clear_index_cache()
+                        py_hits, py_tot = search_index_with_total(q, def_type=dt, source_pack=sp, index_path=idx_native, limit=10, compact=compact)
+                    finally:
+                        if old_env is None:
+                            os.environ.pop("RWFORGE_NO_NATIVE", None)
+                        else:
+                            os.environ["RWFORGE_NO_NATIVE"] = old_env
+                    self.assertEqual(nat_tot, py_tot, (q, dt, sp, compact))
+                    self.assertEqual(nat_hits, py_hits, (q, dt, sp, compact))
+
+            # Log analyzer parity
+            log = tmp / "Player.log"
+            body = ["intro\rprogress", "MARKER_START", "ctx_pre"]
+            for i in range(30):
+                body.append("NullReferenceException: boom at (wrapper dynamic-method) Verse.A:Verse.A.Tick_Patch1 (0x001a) C:\\Users\\Alice\\a.cs:12")
+            body.append("XML error: Could not resolve cross-reference to ThingDef named Missing_1 from alice@example.org 192.168.1.9 76561198012345678")
+            body.append("ctx_post")
+            log.write_bytes(("\n".join(body) + "\n").encode("utf-8"))
+
+            nat_log = analyze_log(log, context=1, max_hits=50, redact=True, since="MARKER_START")
+            try:
+                os.environ["RWFORGE_NO_NATIVE"] = "1"
+                py_log = analyze_log(log, context=1, max_hits=50, redact=True, since="MARKER_START")
+            finally:
+                if old_env is None:
+                    os.environ.pop("RWFORGE_NO_NATIVE", None)
+                else:
+                    os.environ["RWFORGE_NO_NATIVE"] = old_env
+            self.assertEqual(nat_log, py_log)
 
 
 if __name__ == "__main__":

@@ -304,6 +304,27 @@ def analyze_log(
     if not harmony.is_file():
         harmony = None
 
+    from .native import call_json
+
+    native_res = call_json(
+        "rwforge_analyze_log",
+        {
+            "path": str(path),
+            "harmony_path": str(harmony) if harmony else "",
+            "context": max(0, int(context)),
+            "max_hits": max(0, int(max_hits)),
+            "redact": bool(redact),
+            "phase": phase or "",
+            "kind": kind or "",
+            "query": (query or "").strip(),
+            "include_context": bool(include_context),
+            "since": str(since) if since else "",
+            "userprofile": (os.environ.get("USERPROFILE") or str(Path.home())) if redact else "",
+        },
+    )
+    if native_res is not None:
+        return native_res
+
     # Read raw bytes so bare '\r' is not translated into '\n' by universal newlines.
     raw_player = path.read_bytes().decode("utf-8", errors="replace")
     sliced_player, p_offset, since_found = _slice_since(raw_player, since)

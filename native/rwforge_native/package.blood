@@ -1,0 +1,5 @@
+Package {
+    name: "rwforge_native"
+    version: "0.4.2"
+    ffi: Ffi { symbols: ["rwforge_*"] }
+}

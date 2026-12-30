@@ -6,6 +6,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
@@ -151,13 +152,50 @@ class _CachedIndex:
 
 
 _INDEX_CACHE: dict[str, _CachedIndex] = {}
+_NATIVE_INDEX_CACHE: dict[str, tuple[int, int, int]] = {}
+_NATIVE_INDEX_LOCK = threading.Lock()  # a handle must not be closed while another thread searches it
 _XML_FILE_CACHE: dict[str, tuple[int, int, dict[tuple[str, str], str], dict[str, str], dict[str, str]]] = {}
 
 
 def clear_index_cache() -> None:
     """Clear in-memory index and XML caches (useful in tests)."""
+    from .native import close_native_index
+
     _INDEX_CACHE.clear()
+    with _NATIVE_INDEX_LOCK:
+        for _, _, handle in _NATIVE_INDEX_CACHE.values():
+            close_native_index(handle)
+        _NATIVE_INDEX_CACHE.clear()
     _XML_FILE_CACHE.clear()
+
+
+def _get_native_index_handle(path: Path | None = None) -> int | None:
+    """Blood handle for an index this code wrote. Any other or damaged index is left to Python's JSON parser."""
+    from .native import close_native_index, get_native_lib, open_native_index
+
+    if get_native_lib() is None:
+        return None
+
+    target = _resolve_index_path(path)
+    if not target.is_file():
+        raise FileNotFoundError(f"Def index not found: {target}. Run `rwforge index` first.")
+    st = target.stat()
+    key = str(target.resolve())
+    cached = _NATIVE_INDEX_CACHE.get(key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    if cached is not None:
+        close_native_index(cached[2])
+        _NATIVE_INDEX_CACHE.pop(key, None)
+    handle = open_native_index(target) if _sealed_body(target) is not None else None
+    if handle is None:
+        return None
+    if len(_NATIVE_INDEX_CACHE) >= _MAX_INDEX_CACHE:
+        old_key = next(iter(_NATIVE_INDEX_CACHE))
+        _, _, old_handle = _NATIVE_INDEX_CACHE.pop(old_key)
+        close_native_index(old_handle)
+    _NATIVE_INDEX_CACHE[key] = (st.st_mtime_ns, st.st_size, handle)
+    return handle
 
 
 def default_index_path() -> Path:
@@ -396,16 +434,42 @@ def _record_to_dict(rec: DefRecord) -> dict[str, Any]:
     return d
 
 
-def _parse_files(work: list[tuple[Path, str]]) -> Iterable[tuple[list[DefRecord], list[dict[str, str]], set[str]]]:
-    if len(work) < 16:
-        return (_read_defs(path, pack) for path, pack in work)
-    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
-        return iter(list(pool.map(lambda item: _read_defs(*item), work)))
+def _parse_file(path: Path, pack: str) -> tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]:
+    defs, errors, tex = _read_defs(path, pack)
+    return [_record_to_dict(rec) for rec in defs], errors, sorted(tex)
+
+
+def _parse_files(work: list[tuple[Path, str]]) -> Iterable[tuple[list[dict[str, Any]], list[dict[str, str]], list[str]]]:
+    """(records, errors, tex paths) per file, in order. Blood goes first; Python takes every file it hands back."""
+    from .native import parse_defs
+
+    native = parse_defs(work) or [None] * len(work)
+    rest = [item for item, done in zip(work, native) if done is None]
+    if len(rest) < 16:
+        parsed = iter([_parse_file(*item) for item in rest])
+    else:
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            parsed = iter(list(pool.map(lambda item: _parse_file(*item), rest)))
+    return ((done[0], [], done[1]) if done is not None else next(parsed) for done in native)
 
 
 def _seal(body: bytes) -> str:
-    """Hash of this file plus the index text: new parsing code or a damaged index both change it."""
-    return hashlib.sha256(Path(__file__).read_bytes() + body).hexdigest()
+    """Hash of the parsing code plus the index text: a new parser or a damaged index both change it."""
+    from .native import get_native_lib, native_lib_path
+
+    code = Path(__file__).read_bytes()
+    if get_native_lib() is not None:
+        code += native_lib_path().read_bytes()
+    return hashlib.sha256(code + body).hexdigest()
+
+
+def _sealed_body(index: Path) -> bytes | None:
+    """The index text without its seal, or None when missing, damaged or written by other code."""
+    try:
+        body, _, tail = index.read_bytes().rpartition(_SEAL_KEY)
+    except OSError:
+        return None
+    return body if tail == f'"{_seal(body)}"}}\n'.encode() else None
 
 
 def _file_stamp(path: Path) -> list[int] | None:
@@ -421,11 +485,8 @@ def _reusable_files(index: Path) -> dict[tuple[str, str], tuple[list[int], list[
 
     A missing, older or damaged index has no matching seal and returns {}: a full build.
     """
-    try:
-        body, _, tail = index.read_bytes().rpartition(_SEAL_KEY)
-        if tail != f'"{_seal(body)}"}}\n'.encode():
-            return {}
-    except OSError:
+    body = _sealed_body(index)
+    if body is None:
         return {}
     data = json.loads(body + b"}")
     reusable: dict[tuple[str, str], tuple[list[int], list[dict[str, Any]], list[str]]] = {}
@@ -502,8 +563,7 @@ def build_index(
         if hit is not None:
             _, found, tex = hit
         else:
-            defs, bad, tex_set = next(parsed)
-            found, tex = [_record_to_dict(rec) for rec in defs], sorted(tex_set)
+            found, bad, tex = next(parsed)
             errors.extend(bad)
             if bad or (stamp and max(stamp[:2]) >= settled_before):
                 stamp = None  # never reuse a failed read or a file still being edited
@@ -596,6 +656,24 @@ def search_index_with_total(
     source_pack: str | None = None,
     compact: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
+    from .native import search_native_index
+
+    ascii_query = (
+        query.isascii()
+        and (def_type is None or def_type.isascii())
+        and (source_pack is None or source_pack.isascii())
+    )
+    if ascii_query:
+        with _NATIVE_INDEX_LOCK:
+            handle = _get_native_index_handle(index_path)
+            native_out = None
+            if handle is not None:
+                # Strip here: Blood's trim() keeps some control characters that Python's strip() removes.
+                parts = "|".join(part.strip() for part in query.split("|"))
+                native_out = search_native_index(handle, parts, (def_type or "").strip(), (source_pack or "").strip(), limit, compact)
+        if native_out is not None:
+            return native_out
+
     cached = _get_cached_index(index_path)
     subqueries = [part.strip().lower() for part in query.split("|") if part.strip()]
     if not subqueries:
@@ -658,7 +736,7 @@ def search_index_with_total(
                     break
 
     scored: list[tuple[float, dict[str, Any]]] = []
-    for idx in candidates:
+    for idx in sorted(candidates):  # equal scores keep index order
         dn_l, xn_l, lb_l, dt_l, sp_l, cls_l, toks = meta[idx]
         best = 0.0
         for q, qt in parsed_sub:

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased - 2026-12-28
+
+Optional native engine written in Blood for the three slowest paths. Python stays the default and the reference.
+
+- **Build it** with `python scripts/build_native.py` (needs the Blood compiler). Without the library, or with `RWFORGE_NO_NATIVE=1`, everything runs in Python as before. No new Python dependency.
+- **Indexing**: Blood parses the Def files that changed since the last index, on all cores. It hands back any file that is broken or unusual, and Python reads that one. On a real install (2,563 files, 21,444 Defs) a full index takes about 1.15 s instead of 1.63 s. Re-indexing with no changes takes 0.58 s either way, because that time is not spent parsing.
+- **Search**: about 5x faster per query, with the same results in the same order. Equal scores now keep index order in both engines.
+- **Log analysis**: Blood reads plain-ASCII logs. A log with any other text goes to Python, whose redaction understands it.
+
 ## Unreleased - 2026-12-12
 
 MCP performance, token-cost reduction, and real-world RimWorld modding fixes.
