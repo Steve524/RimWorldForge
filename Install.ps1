@@ -2,7 +2,10 @@
 param(
   [switch]$SkipTests,
   [switch]$DryRun,
-  [switch]$NoAgentIntegration
+  [switch]$NoAgentIntegration,
+  # Claude Code MCP registration is opt-in: a user-scope MCP rides along in every
+  # Claude session on the PC. The skill copy and the CLI work without it.
+  [switch]$ClaudeMcp
 )
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
@@ -15,7 +18,11 @@ if ($DryRun) {
   Write-Host "  launcher: $env:LOCALAPPDATA\RimWorldForge\bin\rwforge.cmd"
   Write-Host "  owner doctor: <installed-venv-python> -m rwforge.cli doctor"
   if ($NoAgentIntegration) { Write-Host '  agent integration: disabled by -NoAgentIntegration' }
-  else { Write-Host '  agent integration: add only the rimworldforge MCP and rimworld-forge skill when absent; never delete another profile directory or rewrite its YAML' }
+  else {
+    Write-Host '  agent integration: Hermes rimworld profile MCP + skill when absent; skill copies for Claude Code and Codex; existing rimworld-forge skill copies refreshed from source; never delete another profile directory or rewrite its YAML'
+    if ($ClaudeMcp) { Write-Host '  claude mcp: register rimworldforge at user scope (-ClaudeMcp)' }
+    else { Write-Host '  claude mcp: not registered (opt in with -ClaudeMcp)' }
+  }
   return
 }
 $py = Get-Command python -ErrorAction SilentlyContinue
@@ -72,6 +79,34 @@ function Backup-IntegrationFile([string]$Path) {
 function Restore-IntegrationFile([string]$Path, [string]$Backup) {
   if ($Backup -and (Test-Path -LiteralPath $Backup -PathType Leaf)) { Copy-Item -LiteralPath $Backup -Destination $Path -Force }
 }
+# Installs the skill where absent and refreshes a copy that is ours (its SKILL.md
+# names rimworld-forge) file by file. Nothing in the destination is deleted.
+function Sync-SkillCopy([string]$Destination) {
+  if (-not (Test-Path -LiteralPath $Destination)) {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
+    Copy-Item -LiteralPath $skillSrc -Destination $Destination -Recurse
+    return 'installed'
+  }
+  $marker = Join-Path $Destination 'SKILL.md'
+  if (-not (Test-Path -LiteralPath $marker -PathType Leaf) -or
+      ([IO.File]::ReadAllText($marker) -notmatch '(?m)^name:\s*rimworld-forge\s*$')) {
+    return 'not ours; left unchanged'
+  }
+  $changed = $false
+  foreach ($file in Get-ChildItem -LiteralPath $skillSrc -Recurse -File) {
+    $relative = $file.FullName.Substring($skillSrc.Length).TrimStart('\', '/')
+    $target = Join-Path $Destination $relative
+    $same = (Test-Path -LiteralPath $target -PathType Leaf) -and
+      ([IO.File]::ReadAllBytes($target).Length -eq $file.Length) -and
+      ([Convert]::ToBase64String([IO.File]::ReadAllBytes($target)) -eq [Convert]::ToBase64String([IO.File]::ReadAllBytes($file.FullName)))
+    if (-not $same) {
+      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+      Copy-Item -LiteralPath $file.FullName -Destination $target -Force
+      $changed = $true
+    }
+  }
+  if ($changed) { return 'refreshed from source' } else { return 'already current' }
+}
 
 # --- Hermes: dedicated rimworld profile, optional and additive ---
 $hermes = Get-Command hermes -ErrorAction SilentlyContinue
@@ -91,10 +126,23 @@ if ($NoAgentIntegration) {
     try { $mcpList = & hermes -p rimworld mcp list 2>$null | Out-String } catch {}
     if ($mcpList -notmatch 'rimworldforge') {
       $backup = Backup-IntegrationFile $cfg
-      & hermes -p rimworld mcp add rimworldforge --command $vpy --connect-timeout 30 --args $serverPy 2>$null
-      if ($LASTEXITCODE -ne 0) {
+      $hermesErrorPreference = $ErrorActionPreference
+      $ErrorActionPreference = 'Continue'
+      # Probe the flags this Hermes accepts: newer releases dropped --connect-timeout.
+      $addHelp = ''
+      try { $addHelp = & hermes mcp add --help 2>$null | Out-String } catch {}
+      $addArgs = @('-p', 'rimworld', 'mcp', 'add', 'rimworldforge', '--command', $vpy)
+      if ($addHelp -match '--connect-timeout') { $addArgs += @('--connect-timeout', '30') }
+      $addArgs += @('--args', $serverPy)
+      # `hermes mcp add` probes the server, then asks "Enable all N tools? [Y/n/select]";
+      # answer yes on stdin. It exits 0 even when it saves nothing, so check the list.
+      try { 'y' | & hermes @addArgs 2>$null | Out-Host } catch {}
+      $after = ''
+      try { $after = & hermes -p rimworld mcp list 2>$null | Out-String } catch {}
+      $ErrorActionPreference = $hermesErrorPreference
+      if ($after -notmatch 'rimworldforge') {
         Restore-IntegrationFile $cfg $backup
-        Write-Warning 'hermes mcp add failed; profile config restored'
+        Write-Warning 'hermes mcp add did not register rimworldforge; profile config restored'
       } else {
         Write-Host "registered rimworldforge MCP -> $cfg"
       }
@@ -102,49 +150,41 @@ if ($NoAgentIntegration) {
       Write-Host 'rimworldforge MCP already registered; left unchanged'
     }
     $profSkills = Join-Path $env:LOCALAPPDATA 'hermes\profiles\rimworld\skills\rimworld-forge'
-    if (-not (Test-Path -LiteralPath $profSkills)) {
-      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $profSkills) | Out-Null
-      Copy-Item $skillSrc $profSkills -Recurse
-      Write-Host 'skill installed into rimworld profile'
-    } else {
-      Write-Host 'rimworld-forge profile skill already present; left unchanged'
-    }
+    Write-Host ("rimworld profile skill: " + (Sync-SkillCopy $profSkills))
   }
   Write-Host 'use it with:  rimworld  (wrapper) or  hermes -p rimworld'
 } else {
   Write-Host 'hermes CLI not found - skipped Hermes profile'
 }
 
-# --- Claude Code: user-scope MCP + skill copy, additive only ---
+# --- Claude Code: skill copy by default; user-scope MCP only with -ClaudeMcp ---
 $claude = Get-Command claude -ErrorAction SilentlyContinue
 if ($claude -and -not $NoAgentIntegration) {
   Write-Host ''
   Write-Host '== Claude Code =='
-  $claudeErrorPreference = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  $list = (claude mcp list 2>$null | Out-String)
-  if ($list -notmatch 'rimworldforge') {
-    $claudeCfg = Join-Path $env:USERPROFILE '.claude.json'
-    $backup = Backup-IntegrationFile $claudeCfg
-    & claude mcp add --scope user rimworldforge -- $vpy $serverPy 2>$null
-    if ($LASTEXITCODE -ne 0) {
-      Restore-IntegrationFile $claudeCfg $backup
-      Write-Warning 'claude mcp add failed; Claude config restored'
+  if ($ClaudeMcp) {
+    $claudeErrorPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $list = (claude mcp list 2>$null | Out-String)
+    if ($list -notmatch 'rimworldforge') {
+      $claudeCfg = Join-Path $env:USERPROFILE '.claude.json'
+      $backup = Backup-IntegrationFile $claudeCfg
+      & claude mcp add --scope user rimworldforge -- $vpy $serverPy 2>$null
+      if ($LASTEXITCODE -ne 0) {
+        Restore-IntegrationFile $claudeCfg $backup
+        Write-Warning 'claude mcp add failed; Claude config restored'
+      }
+    } else {
+      Write-Host 'rimworldforge MCP already registered; left unchanged'
     }
+    $ErrorActionPreference = $claudeErrorPreference
+    $list = (claude mcp list 2>$null | Out-String)
+    if ($list -match 'rimworldforge') { Write-Host 'rimworldforge MCP registered (user scope)' } else { Write-Warning 'claude mcp registration missing' }
   } else {
-    Write-Host 'rimworldforge MCP already registered; left unchanged'
+    Write-Host 'Claude MCP not registered (opt in with -ClaudeMcp); the skill and the rwforge CLI work without it'
   }
-  $ErrorActionPreference = $claudeErrorPreference
-  $list = (claude mcp list 2>$null | Out-String)
-  if ($list -match 'rimworldforge') { Write-Host 'rimworldforge MCP registered (user scope)' } else { Write-Warning 'claude mcp registration missing' }
   $ccSkills = Join-Path $env:USERPROFILE '.claude\skills\rimworld-forge'
-  if (-not (Test-Path -LiteralPath $ccSkills)) {
-    New-Item -ItemType Directory -Force -Path (Split-Path $ccSkills) | Out-Null
-    Copy-Item $skillSrc $ccSkills -Recurse
-    Write-Host 'skill installed into ~/.claude/skills'
-  } else {
-    Write-Host 'rimworld-forge Claude skill already present; left unchanged'
-  }
+  Write-Host ("Claude skill: " + (Sync-SkillCopy $ccSkills))
 } elseif ($NoAgentIntegration) {
   Write-Host 'Claude integration disabled by -NoAgentIntegration'
 } else {
@@ -154,14 +194,28 @@ if ($claude -and -not $NoAgentIntegration) {
 # --- Codex CLI: optional skill copy, additive only ---
 $codexDir = Join-Path $env:USERPROFILE '.codex'
 if ((Test-Path $codexDir) -and -not $NoAgentIntegration) {
-  $cxSkills = Join-Path $codexDir 'skills\rimworld-forge'
-  if (-not (Test-Path -LiteralPath $cxSkills)) {
-    New-Item -ItemType Directory -Force -Path (Split-Path $cxSkills) | Out-Null
-    Copy-Item $skillSrc $cxSkills -Recurse
-    Write-Host ''
-    Write-Host '== Codex == skill copied to ~/.codex/skills (Codex has no native MCP project scope; point it at the server command manually if wanted)'
-  } else {
-    Write-Host 'rimworld-forge Codex skill already present; left unchanged'
+  $cxSkills = Join-Path $env:USERPROFILE '.agents\skills\rimworld-forge'
+  $cxOld = Join-Path $codexDir 'skills\rimworld-forge'
+  if ((Test-Path -LiteralPath (Join-Path $cxOld 'SKILL.md')) -and -not ((Get-Item -LiteralPath $cxOld -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    # Codex reads both folders and would list it twice: the older copy moves aside.
+    $aside = Join-Path $env:LOCALAPPDATA ('RimWorldForge\old-codex-skill-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $aside) | Out-Null
+    Move-Item -LiteralPath $cxOld -Destination $aside
+  }
+  Write-Host ''
+  Write-Host ("== Codex == skill: " + (Sync-SkillCopy $cxSkills) + ' (Codex has no native MCP project scope; point it at the server command manually if wanted)')
+}
+
+# --- Other Hermes profiles: refresh copies of this skill that already exist ---
+if (-not $NoAgentIntegration) {
+  $hermesProfiles = Join-Path $env:LOCALAPPDATA 'hermes\profiles'
+  if (Test-Path -LiteralPath $hermesProfiles) {
+    foreach ($prof in Get-ChildItem -LiteralPath $hermesProfiles -Directory) {
+      $copy = Join-Path $prof.FullName 'skills\rimworld-forge'
+      if ($prof.Name -ne 'rimworld' -and (Test-Path -LiteralPath $copy)) {
+        Write-Host ("hermes $($prof.Name) skill: " + (Sync-SkillCopy $copy))
+      }
+    }
   }
 }
 

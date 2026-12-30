@@ -16,7 +16,7 @@ from typing import Any
 
 from .discovery import game_version_short, managed_dir
 from .util import ensure_dir, read_json, safe_slug, sha256_file, write_json
-from .versions import SUPPORTED_VERSIONS
+from .versions import DEFAULT_VERSION, SUPPORTED_VERSIONS
 
 CSPROJ_16 = r'''<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
@@ -80,7 +80,7 @@ def _target_version(workspace: Path, requested: str | None, game_root: Path) -> 
         version = requested.strip()
     else:
         config = read_json(workspace / "forge.json") if (workspace / "forge.json").is_file() else {}
-        version = str(config.get("targetRimWorld") or game_version_short(game_root) or "1.6")
+        version = str(config.get("targetRimWorld") or game_version_short(game_root) or DEFAULT_VERSION)
     if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"Unsupported RimWorld version '{version}'. Use one of: {', '.join(SUPPORTED_VERSIONS)}")
     return version
@@ -150,7 +150,7 @@ def build(workspace: Path, approve: bool = False, target_version: str | None = N
     if not dotnet:
         return {"ok": False, "dependency": "dotnet", "reason": "dotnet was not found on PATH"}
     config = read_json(workspace / "forge.json") if (workspace / "forge.json").is_file() else {}
-    version = target_version or str(config.get("targetRimWorld") or "1.6")
+    version = target_version or str(config.get("targetRimWorld") or DEFAULT_VERSION)
     if version not in SUPPORTED_VERSIONS:
         raise ValueError(f"Unsupported RimWorld version '{version}'")
     results: list[dict[str, Any]] = []

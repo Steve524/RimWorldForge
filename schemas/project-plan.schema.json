@@ -67,6 +67,66 @@
               }
             ]
           }
+        },
+        "modVersion": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "modIconPath": {
+          "type": "string"
+        },
+        "shortName": {
+          "type": "string"
+        },
+        "authors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "loadAfter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "loadBefore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forceLoadAfter": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forceLoadBefore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "incompatibleWith": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "loadAfterByVersion": {
+          "type": "object"
+        },
+        "loadBeforeByVersion": {
+          "type": "object"
+        },
+        "incompatibleWithByVersion": {
+          "type": "object"
+        },
+        "descriptionsByVersion": {
+          "type": "object"
         }
       },
       "additionalProperties": true
@@ -91,14 +151,58 @@
             "type": "object"
           },
           "fields": {
-            "type": "object",
-            "required": [
-              "defName"
-            ]
+            "type": "object"
           },
           "sourceExample": {
             "type": "object",
             "additionalProperties": true
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "properties": {
+              "fields": {
+                "required": [
+                  "defName"
+                ]
+              }
+            }
+          },
+          {
+            "required": [
+              "attributes"
+            ],
+            "properties": {
+              "attributes": {
+                "required": [
+                  "Name",
+                  "Abstract"
+                ]
+              }
+            }
+          }
+        ]
+      }
+    },
+    "patches": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "class",
+          "fields"
+        ],
+        "properties": {
+          "class": {
+            "type": "string",
+            "minLength": 1
+          },
+          "file": {
+            "type": "string"
+          },
+          "fields": {
+            "type": "object"
           }
         },
         "additionalProperties": false

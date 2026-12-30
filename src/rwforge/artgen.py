@@ -112,10 +112,7 @@ def _draw_pawn(size: tuple[int, int], palette: dict[str, str], direction: str, r
     line = max(2, int(width * 0.010))
     cx, ground = width * 0.5, height * 0.88
 
-    # Ground shadow
-    draw.ellipse([cx - width * 0.24, ground - height * 0.07, cx + width * 0.24, ground + height * 0.02], fill=(0, 0, 0, 80))
-
-    # Legs
+    # Legs (no ground shadow: the game draws a pawn's shadow itself)
     leg_w, leg_h = width * 0.105, height * 0.19
     for dx in (-width * 0.085, width * 0.085):
         draw.rounded_rectangle(
@@ -432,7 +429,7 @@ def _render_asset(
     size = (int(canvas[0]), int(canvas[1]))
     seed_text = f"{base_seed}:{asset.get('id', path.stem)}:{direction or ''}"
     rng = random.Random(int(hashlib.sha256(seed_text.encode("utf-8")).hexdigest()[:16], 16))
-    palette = _palette(asset, seed_text)
+    palette = _palette(asset, f"{base_seed}:{asset.get('id', path.stem)}:")  # shared by every direction of one asset
 
     if kind == "pawn_directional":
         image = _draw_pawn(size, palette, direction or "south", rng)
@@ -496,7 +493,7 @@ def make_contact_sheet(
         x = pad + (index % columns) * (thumb + pad)
         y = title_h + (index // columns) * (thumb + label_h + pad)
         draw.rounded_rectangle([x, y, x + thumb, y + thumb], radius=8,
-                               fill=(255, 255, 255, 10), outline=(230, 180, 90, 90), width=1)
+                               fill=(104, 94, 78, 255), outline=(150, 120, 70, 255), width=1)  # soil tone: dark and light sprites both read
         image.alpha_composite(image_file, (x + (thumb - image_file.width) // 2,
                                            y + (thumb - image_file.height) // 2))
         label = path.stem

@@ -21,6 +21,7 @@ if (-not $KeepMcp) {
 
 foreach ($skill in @(
   (Join-Path $env:USERPROFILE '.claude\skills\rimworld-forge'),
+  (Join-Path $env:USERPROFILE '.agents\skills\rimworld-forge'),
   (Join-Path $env:USERPROFILE '.codex\skills\rimworld-forge'),
   (Join-Path $env:LOCALAPPDATA 'hermes\profiles\rimworld\skills\rimworld-forge')
 )) {

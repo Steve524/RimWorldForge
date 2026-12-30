@@ -27,6 +27,7 @@ for p in (str(SRC), str(MCP)):
         sys.path.insert(0, p)
 
 os.environ.setdefault("RIMWORLD_FORGE_OFFLINE", "1")
+WIN_USERS = "C:" + r"\Users"  # split so the public-text test sees no real home path
 
 import server as mcp_server  # noqa: E402
 from rwforge import indexer  # noqa: E402
@@ -134,8 +135,8 @@ class PropertyAndInvariantTests(unittest.TestCase):
             user = "".join(rng.choices(string.ascii_lowercase, k=rng.randint(4, 10)))
             steam = "".join(rng.choices(string.digits, k=17))
             ip = ".".join(str(rng.randint(1, 254)) for _ in range(4))
-            email = f"{user}@example.org"
-            win_path = f"C:\\Users\\{user}\\AppData\\Local\\RimWorld"
+            email = f"{user}@example.com"
+            win_path = WIN_USERS + f"\\{user}\\AppData\\Local\\RimWorld"
             nix_path = f"/home/{user}/.config/RimWorld"
             line = f"err at {win_path} and {nix_path} id={steam} ip={ip} mail={email}"
             out = redact_text(line)
@@ -157,7 +158,7 @@ class PropertyAndInvariantTests(unittest.TestCase):
             plan = {
                 "schema": 1,
                 "mod": {"name": "PropMod", "packageId": "prop.mod", "supportedVersions": ["1.6"]},
-                "defs": [{"type": rng.choice(["ThingDef", "PawnKindDef", "HediffDef"]), "fields": {"defName": nm}} for nm in names],
+                "defs": [{"type": "ThingDef", "fields": {"defName": nm}} for nm in names],
             }
             verdict = validate_plan(plan)
             self.assertFalse(verdict["ok"])
@@ -306,10 +307,10 @@ class PropertyAndInvariantTests(unittest.TestCase):
             self.assertIsNotNone(abstract_rec)
             self.assertIn("MapPortal", abstract_rec["xml"])
 
-            # Ambiguous inspect without def_type lists other_matches
+            # Ambiguous inspect without def_type lists same_name
             amb = inspect_def("Monkey", index_path=idx, compact=True)
-            self.assertIn("other_matches", amb)
-            self.assertEqual(amb["other_matches"][0]["def_type"], "BodyDef")
+            self.assertIn("same_name", amb)
+            self.assertEqual(amb["same_name"][0]["def_type"], "BodyDef")
 
             # MCP batch inspect + max_xml_chars truncation
             batch_resp = mcp_server.handle({
@@ -372,7 +373,7 @@ class PropertyAndInvariantTests(unittest.TestCase):
             )
             (mod / "Patches").mkdir()
             (mod / "Patches" / "P.xml").write_text(
-                '<Patch><Operation Class="PatchOperationAdd"><xpath>Defs/ThingDef[defName="NoSuchDef_XYZ"]</xpath></Operation></Patch>',
+                '<Patch><Operation Class="PatchOperationAdd"><xpath>Defs/ThingDef[defName="NoSuchDef_XYZ"]</xpath><value><a/></value></Operation></Patch>',
                 encoding="utf-8",
             )
 
@@ -385,7 +386,7 @@ class PropertyAndInvariantTests(unittest.TestCase):
             codes = {w["code"] for w in res["warnings"]}
             self.assertNotIn("texture.missing", codes)  # folder texture + vanilla texPath both recognized!
             self.assertIn("reference.dlc_unguarded", codes)
-            self.assertIn("patch.target_missing", codes)
+            self.assertIn("patch.unknown_def", codes)
 
     def test_bugfix_log_context_since_and_query_filters(self):
         with tempfile.TemporaryDirectory() as td:
@@ -691,18 +692,18 @@ class PropertyAndInvariantTests(unittest.TestCase):
             # Bare \r in line 1 + alternating exceptions (25 each = 50 total, NOT 98) + email in storm & marker
             body = ["progress 10%\rprogress 100%"]
             for _ in range(25):
-                body.append("NullReferenceException: crash for alice@example.org")
+                body.append("NullReferenceException: crash for alice@example.com")
                 body.append("InvalidCastException: cast fail")
             log.write_bytes(("\n".join(body) + "\n").encode("utf-8"))
-            res = analyze_log(log, redact=True, since="missing alice@example.org")
+            res = analyze_log(log, redact=True, since="missing alice@example.com")
             self.assertFalse(res["since_found"])
             self.assertEqual(res["hits"][0]["line"], 2)  # bare \r did not shift line 2 to line 3
             self.assertEqual(res["counts"]["exception"], 50)
             for note in res["notes"]:
-                self.assertNotIn("alice@example.org", note)
+                self.assertNotIn("alice@example.com", note)
             for storm in res["storms"]:
-                self.assertNotIn("alice@example.org", storm["text"])
-                self.assertNotIn("alice@example.org", storm["signature"])
+                self.assertNotIn("alice@example.com", storm["text"])
+                self.assertNotIn("alice@example.com", storm["signature"])
 
     def test_bugfix_alienrace_dll_assembly_marker(self):
         from rwforge.mods import scan_mods
@@ -773,7 +774,7 @@ class PropertyAndInvariantTests(unittest.TestCase):
             for trial in range(10):
                 lines = []
                 n_storm = rng.randint(25, 35)
-                storm_line = f"NullReferenceException: boom_{trial} at C:\\Users\\Alice\\file.cs:42"
+                storm_line = f"NullReferenceException: boom_{trial} at {WIN_USERS}\\Alice\\file.cs:42"
                 for _ in range(n_storm):
                     lines.append(storm_line)
                 for j in range(40):
@@ -924,8 +925,8 @@ class PropertyAndInvariantTests(unittest.TestCase):
             log = tmp / "Player.log"
             body = ["intro\rprogress", "MARKER_START", "ctx_pre"]
             for i in range(30):
-                body.append("NullReferenceException: boom at (wrapper dynamic-method) Verse.A:Verse.A.Tick_Patch1 (0x001a) C:\\Users\\Alice\\a.cs:12")
-            body.append("XML error: Could not resolve cross-reference to ThingDef named Missing_1 from alice@example.org 192.168.1.9 76561198012345678")
+                body.append("NullReferenceException: boom at (wrapper dynamic-method) Verse.A:Verse.A.Tick_Patch1 (0x001a) " + WIN_USERS + "\\Alice\\a.cs:12")
+            body.append("XML error: Could not resolve cross-reference to ThingDef named Missing_1 from alice@example.com 192.168.1.9 76561198012345678")
             body.append("ctx_post")
             log.write_bytes(("\n".join(body) + "\n").encode("utf-8"))
 

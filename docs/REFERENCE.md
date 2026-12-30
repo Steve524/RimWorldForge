@@ -20,7 +20,7 @@ The foundation targets RimWorld **1.6 and 1.7** and knows the current expansion 
 | Logs | `LocalLow/.../Player.log` | `LocalLow/.../Logs/Player.log` + `harmony.log.txt` |
 | C# references | `Assembly-CSharp`, `UnityEngine`, `UnityEngine.CoreModule` | `Assembly-CSharp`, `UnityStubs`, `Waylith` |
 
-1.7 is still an unstable Steam branch as of October 2026; the 1.6 path remains the default for new projects.
+1.7 has been the stable Steam build since 2026-12-03 (Ludeon, "Update 1.7 is out now"). PCs without Vulkan support can stay on 1.6, which Forge still supports in full. New projects declare the installed game's version; with no game found they declare 1.7. Pass `--rimworld-version 1.6` (repeatable) to declare something else, and declare only versions you have tested.
 
 The first design rule is **inspect before inventing**. RimWorld's Defs map directly onto C# `Def` classes and vanilla Defs are the best practical schema examples. A weak model becomes dramatically more reliable when it can search the installed game instead of guessing tag names from memory.
 
@@ -37,9 +37,9 @@ The first design rule is **inspect before inventing**. RimWorld's Defs map direc
 | Emit production image prompts from asset manifests | implemented |
 | Inspect source XML for an indexed Def | implemented |
 | Create isolated mod workspaces | implemented |
-| Generate `About.xml`, Def XML and `LoadFolders.xml` from typed JSON plans | implemented |
+| Generate `About.xml`, Def XML, PatchOperation XML and `LoadFolders.xml` from typed JSON plans | implemented |
 | Generic nested XML fields, lists and XML attributes | implemented |
-| Static About/Def/Patch validation | implemented |
+| Static About/Def/Patch validation, PatchOperation shape and XPath dry run against the index | implemented |
 | Duplicate defName and texture-path checks | implemented |
 | Conservative reference checks against a real game index (vanilla + installed mods) | implemented |
 | Clean build folder, ZIP, SHA-256 file manifest and receipt | implemented |
@@ -279,7 +279,7 @@ Start it with:
 .venv\Scripts\python.exe mcp_server\server.py
 ```
 
-It uses a tiny stdio JSON-RPC implementation and no external MCP SDK. Keep it disabled outside RimWorld work to preserve prompt context. The companion skill carries the workflow intelligence so the MCP does not need dozens of micro-tools.
+It uses a tiny stdio JSON-RPC implementation and no external MCP SDK. Keep it disabled outside RimWorld work to preserve prompt context: the installer registers it only in the Hermes `rimworld` profile, and in Claude Code only with `Install.ps1 -ClaudeMcp`. `rw_project_new` takes `rimworld_version` (a list of `1.6`/`1.7`) like the CLI's `--rimworld-version`, and `rw_index` takes `mods_root` as one path or a list. The companion skill carries the workflow intelligence so the MCP does not need dozens of micro-tools.
 
 ## Evidence tiers
 
@@ -296,7 +296,7 @@ A build receipt records the evidence that actually exists. [VALIDATION.md](VALID
 
 ## Current source of truth
 
-The foundation was grounded against current references in October 2026:
+The foundation was grounded against current references in October 2026 and rechecked for the 1.7 stable release in December 2026:
 
 - RimWorld Wiki: Mod Folder Structure, About.xml, XML Defs, XML file structure
 - RimWorld Wiki: RimWorld 1.7 Mod Updates (net10.0, Harmony 3, new `Logs/` folder)

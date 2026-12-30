@@ -50,9 +50,11 @@ https://github.com/erdelf/AlienRaces
 
 `About/About.xml` currently declares 1.6 support. Its project description states that it can define custom humanoid races largely through XML and supports graphics/body addons, gender distribution, backstories, thoughts and race restrictions. Forge treats HAR as an optional dependency, never a vendored component.
 
-### RimWorld 1.7 and the Waylith engine (October 2026)
+### RimWorld 1.7 and the Waylith engine (October 2026, stable December 2026)
 
 https://ludeon.com/blog/2026/10/announcing-the-waylith-engine-and-update-1-7/
+https://ludeon.com (post "Update 1.7 is out now", 2026-12-03)
+https://rimworldwiki.com/wiki/Version_1.7
 https://rimworldwiki.com/wiki/Modding_Tutorials/RimWorld_1.7_Mod_Updates
 https://docs.google.com/document/d/e/2PACX-1vSykw5_DYaaw42nEznI9zmBZVT_Vgg2bxYq_v2XWvAsHC3QSKFuDK2OyiQ5WC9jvVRUcrjpFt7xLLF5/pub
 https://github.com/pardeike/HarmonyRimWorld
@@ -60,8 +62,9 @@ https://github.com/pardeike/HarmonyRimWorld
 1.7 moves the game to the Waylith engine and .NET 10. Mods compile against
 `Assembly-CSharp.dll`, `UnityStubs.dll` and `Waylith.dll`; Harmony 3 enforces
 injection type checks. `Player.log` moves to a `Logs/` subfolder and Harmony
-writes `harmony.log.txt` beside it. The update is on the unstable Steam branch
-as of October 2026; the main branch remains 1.6.
+writes `harmony.log.txt` beside it. 1.7 went from the beta branch to the
+stable Steam build on 2026-12-03. 1.6 saves load in 1.7, most mods load
+unchanged, and PCs that fail the new Vulkan check can stay on 1.6.
 
 ### Harmony
 https://github.com/pardeike/Harmony

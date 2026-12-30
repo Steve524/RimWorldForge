@@ -623,6 +623,13 @@ def build_index(
     }
 
 
+def index_or_default(path: Path | None) -> Path | None:
+    """An explicit index, else the state index when it is usable, else None (no game knowledge)."""
+    if path is not None:
+        return path
+    return default_index_path() if index_status()["usable"] else None
+
+
 def load_index(path: Path | None = None) -> dict[str, Any]:
     return _get_cached_index(path).data
 
@@ -827,6 +834,7 @@ def _lookup_parent(cached: _CachedIndex, parent_lower: str, def_type: str | None
         for r in matches:
             if (r.get("def_type") or "").lower() == dt_l:
                 return r
+        return None  # a Name only serves Defs of its own type
     return matches[0]
 
 
@@ -915,11 +923,12 @@ def _inspect_one(
             xml = xml[:max_xml_chars] + "\n<!-- truncated -->"
             xml_truncated = True
     chain = _parent_chain(rec, cached)
-    other_types = [
-        {"def_type": m.get("def_type"), "source_pack": m.get("source_pack")}
+    # An animal is a ThingDef and a PawnKindDef of one name; a mod may also redefine a Def.
+    same_name = [
+        {"def_type": m.get("def_type"), "source_pack": m.get("source_pack"), "source_file": m.get("source_file")}
         for m in all_matches
-        if m is not rec
-    ]
+        if m is not rec and (not def_type or m.get("def_type") == rec.get("def_type"))
+    ][:10]
     if compact:
         out: dict[str, Any] = {
             "def_type": rec.get("def_type"),
@@ -935,8 +944,8 @@ def _inspect_one(
             out["parent_name"] = rec["parent_name"]
         if rec.get("abstract"):
             out["abstract"] = True
-        if other_types and not def_type:
-            out["other_matches"] = other_types[:10]
+        if same_name:
+            out["same_name"] = [{k: v for k, v in m.items() if k != "source_file"} for m in same_name]
         if chain:
             out["parent_chain"] = [
                 {k: v for k, v in p.items() if k != "source_file" and (k != "abstract" or v)}
@@ -954,8 +963,8 @@ def _inspect_one(
         "parent_chain": chain,
         "note": "Raw XML plus the ParentName chain. Forge does not emulate Verse.XmlInheritance merging; inherited fields must be read from the parent records.",
     }
-    if other_types and not def_type:
-        res["other_matches"] = other_types[:10]
+    if same_name:
+        res["same_name"] = same_name
     if xml_truncated:
         res["xml_truncated"] = True
     return res

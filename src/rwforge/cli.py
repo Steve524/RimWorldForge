@@ -13,18 +13,72 @@ from .blueprints import blueprint_from_def
 from .builder import build_project, rollback_stage, stage_project
 from .csharp import build as csharp_build, scaffold as csharp_scaffold
 from .demo import run_demo
-from .discovery import discover_game, doctor, player_log_path
+from .discovery import discover_game, doctor, package_root, player_log_path
 from .generator import apply_plan, validate_plan
-from .indexer import build_index, inspect_def, search_index
+from .indexer import build_index, index_or_default, inspect_def, search_index
 from .logs import analyze_log
 from .mods import scan_mods
 from .project import new_project
 from .util import read_json, state_root
 from .validator import validate_workspace
+from .versions import DEFAULT_VERSION, SUPPORTED_VERSIONS
 
 
-def emit(value, pretty: bool = True) -> None:
-    print(json.dumps(value, indent=2 if pretty else None, ensure_ascii=False, sort_keys=True))
+GOLDEN_PATH = """\
+start here:
+  rwforge doctor                      forge health; the game is optional
+  rwforge demo --output Workspaces/Demo   offline proof of the whole pipeline
+golden path:
+  project-new -> write plans/<name>.plan.json -> plan-validate -> generate
+  -> assets-generate -> validate -> build
+output: one JSON object on stdout (compact when piped); --json is accepted
+exit codes: 0 ok, 2 failure or usage error, 130 interrupted
+"""
+
+
+class UsageError(Exception):
+    def __init__(self, message: str, prog: str) -> None:
+        super().__init__(message)
+        self.prog = prog
+
+
+class _Parser(argparse.ArgumentParser):
+    """Usage errors become one JSON envelope on stdout instead of stderr text."""
+
+    def error(self, message: str):  # type: ignore[override]
+        raise UsageError(message, self.prog)
+
+
+def emit(value, pretty: bool | None = None) -> None:
+    if pretty is None:
+        try:
+            pretty = sys.stdout.isatty()
+        except (AttributeError, ValueError):
+            pretty = False
+    # A pipe on Windows may use a legacy code page; escape rather than crash on a path.
+    encoding = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "")
+    print(json.dumps(value, indent=2 if pretty else None, ensure_ascii=encoding != "utf8", sort_keys=True))
+
+
+def usage_envelope(exc: UsageError, commands: list[str]) -> dict:
+    """{ok, error, fix, next}: `next` names the one subcommand to look at."""
+    import difflib
+
+    parts = exc.prog.split()
+    sub = parts[1] if len(parts) > 1 else None
+    message = str(exc)
+    if sub is None:
+        bad = message.split("invalid choice: ")[-1].split("'")[1] if "invalid choice: '" in message else ""
+        guess = difflib.get_close_matches(bad, commands, n=1) if bad else []
+        sub = guess[0] if guess else None
+    next_command = f"rwforge {sub} --help" if sub else "rwforge doctor"
+    return {
+        "ok": False,
+        "error": message,
+        "error_type": "usage",
+        "fix": f"check the arguments of `{exc.prog}`" if len(parts) > 1 else "name one of the rwforge subcommands",
+        "next": next_command,
+    }
 
 
 def _debug_log(argv: list[str], result: dict) -> None:
@@ -53,9 +107,14 @@ def require_game(explicit: str | None) -> Path:
 
 
 def capabilities() -> dict:
+    docs = package_root() / "docs"
     return {
         "ok": True,
         "version": __version__,
+        "docs_root": str(docs) if docs.is_dir() else None,
+        "start": ["rwforge doctor", "rwforge demo --output Workspaces/Demo"],
+        "default_rimworld_version": DEFAULT_VERSION,
+        "supported_rimworld_versions": list(SUPPORTED_VERSIONS),
         "capabilities": {
             "game_discovery": "implemented",
             "rimworld_16_17_layouts": "implemented",
@@ -71,6 +130,8 @@ def capabilities() -> dict:
             "about_xml_generation": "implemented",
             "loadfolders_generation": "implemented",
             "static_xml_validation": "implemented",
+            "typed_patch_operations": "implemented",
+            "patch_xpath_dry_run": "implemented_with_index",
             "candidate_reference_validation": "implemented_with_index",
             "texture_presence_checks": "implemented",
             "deterministic_build_zip_receipt": "implemented",
@@ -93,112 +154,136 @@ def capabilities() -> dict:
 
 
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="rwforge", description="RimWorldForge local-first AI modding workbench")
+    p = _Parser(
+        prog="rwforge",
+        description="RimWorldForge: local-first AI modding workbench for RimWorld 1.6 and 1.7.",
+        epilog=GOLDEN_PATH,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     p.add_argument("--version", action="version", version=f"rwforge {__version__}")
-    sub = p.add_subparsers(dest="command", required=True)
+    sub = p.add_subparsers(dest="command", required=True, metavar="<command>")
+    versions = list(SUPPORTED_VERSIONS)
 
-    d = sub.add_parser("doctor")
-    d.add_argument("--game")
+    def cmd(name: str, text: str) -> argparse.ArgumentParser:
+        return sub.add_parser(name, help=text, description=text)
 
-    sub.add_parser("capabilities")
+    d = cmd("doctor", "forge health first; game, dotnet and skill copies are named warnings (run this first)")
+    d.add_argument("--game", help="RimWorld install folder (else RIMWORLD_ROOT, then Steam discovery)")
 
-    idx = sub.add_parser("index")
-    idx.add_argument("--game")
+    cmd("capabilities", "implemented/unsupported capability matrix, docs_root and evidence order")
+
+    idx = cmd("index", "build the Def index from the game, DLC and installed/Workshop mods (needs the game)")
+    idx.add_argument("--game", help="RimWorld install folder")
     idx.add_argument("--mods-root", action="append", help="Extra mods directory to index (repeatable). Defaults to auto-discovery: game Mods folder + every Steam library Workshop root (or RIMWORLD_WORKSHOP_ROOT / RIMWORLD_MODS_ROOT env overrides).")
-    idx.add_argument("--output")
+    idx.add_argument("--output", help="index file (default: <state>/indexes/defs-index.json)")
+    idx.add_argument("--version", dest="active_version", choices=versions, help="index as this RimWorld version (default: the installed game's)")
 
-    s = sub.add_parser("search")
+    s = cmd("search", "rank indexed Defs by name, label, type or concept (needs an index)")
     s.add_argument("query")
-    s.add_argument("--type")
-    s.add_argument("--index")
-    s.add_argument("--limit", type=int, default=20)
+    s.add_argument("--type", help="Def type filter, e.g. ThingDef")
+    s.add_argument("--index", help="index file (default: the state index)")
+    s.add_argument("--limit", type=int, default=20, help="maximum results (default 20)")
 
-    ins = sub.add_parser("inspect")
-    ins.add_argument("def_name")
-    ins.add_argument("--index")
+    ins = cmd("inspect", "one indexed Def with its raw XML and ParentName chain (needs an index)")
+    ins.add_argument("def_name", help="defName, or the Name of an abstract parent")
+    ins.add_argument("--type", help="Def type, when several types share the name, e.g. PawnKindDef")
+    ins.add_argument("--index", help="index file (default: the state index)")
 
-    bp = sub.add_parser("def-blueprint")
+    bp = cmd("def-blueprint", "clone an installed Def into an editable typed plan (needs an index)")
     bp.add_argument("def_name")
     bp.add_argument("new_def_name")
-    bp.add_argument("--output", required=True)
-    bp.add_argument("--index")
+    bp.add_argument("--type", help="Def type, when several types share the name, e.g. PawnKindDef")
+    bp.add_argument("--output", required=True, help="plan JSON to write")
+    bp.add_argument("--index", help="index file (default: the state index)")
     bp.add_argument("--package-id", default="author.blueprint")
     bp.add_argument("--mod-name", default="Blueprint Mod")
 
-    ms = sub.add_parser("mods-scan")
-    ms.add_argument("--game")
+    ms = cmd("mods-scan", "list installed/Workshop mods and detect frameworks such as HAR and Harmony (needs the game)")
+    ms.add_argument("--game", help="RimWorld install folder")
 
-    pn = sub.add_parser("project-new")
+    pn = cmd("project-new", "create an isolated mod workspace outside the live game")
     pn.add_argument("name")
-    pn.add_argument("--package-id", required=True)
+    pn.add_argument("--package-id", required=True, help="globally distinctive id with a dot, e.g. author.modname")
     pn.add_argument("--author", default="")
     pn.add_argument("--description", default="Generated with RimWorldForge.")
-    pn.add_argument("--workspace")
-    pn.add_argument("--rimworld-version", action="append", dest="rimworld_version", help="Supported RimWorld version (repeatable, default 1.6)")
+    pn.add_argument("--workspace", help="workspace folder (default: ./<name>)")
+    pn.add_argument("--rimworld-version", action="append", dest="rimworld_version", choices=versions,
+                    help=f"supported RimWorld version (repeatable; default: the installed game's, else {DEFAULT_VERSION})")
 
-    pv = sub.add_parser("plan-validate")
+    pv = cmd("plan-validate", "check a typed JSON plan without writing files")
     pv.add_argument("plan")
 
-    gen = sub.add_parser("generate")
+    gen = cmd("generate", "apply a valid plan: About.xml, Def XML, Patch XML, LoadFolders.xml, asset manifest")
     gen.add_argument("workspace")
     gen.add_argument("plan")
 
-    val = sub.add_parser("validate")
+    val = cmd("validate", "static checks: About, Def/Patch XML, duplicates, textures, references")
     val.add_argument("workspace")
-    val.add_argument("--index")
+    val.add_argument("--index", help="index file for reference checks (default: the state index when present)")
 
-    b = sub.add_parser("build")
+    b = cmd("build", "validate, then write a clean mod folder, ZIP and SHA-256 receipt")
     b.add_argument("workspace")
-    b.add_argument("--index")
+    b.add_argument("--index", help="index file for reference checks (default: the state index when present)")
 
-    st = sub.add_parser("stage")
+    st = cmd("stage", "copy the built mod into RimWorld/Mods with backup and manifest (needs --approve)")
     st.add_argument("workspace")
-    st.add_argument("--game")
-    st.add_argument("--approve", action="store_true")
+    st.add_argument("--game", help="RimWorld install folder")
+    st.add_argument("--approve", action="store_true", help="allow the write into RimWorld/Mods")
 
-    ap = sub.add_parser("art-prompts")
+    ap = cmd("art-prompts", "write one production image prompt per declared asset")
     ap.add_argument("workspace")
 
-    ag = sub.add_parser("assets-generate")
+    ag = cmd("assets-generate", "draw the declared textures locally with Pillow (free, offline, deterministic)")
     ag.add_argument("workspace")
     ag.add_argument("--force", action="store_true", help="Overwrite existing generated assets")
     ag.add_argument("--seed", help="Deterministic seed for palettes and shapes")
 
-    ash = sub.add_parser("assets-sheet", help="combine generated PNGs into one review sheet")
+    ash = cmd("assets-sheet", "combine generated PNGs into one review sheet")
     ash.add_argument("workspace")
-    ash.add_argument("--output")
+    ash.add_argument("--output", help="sheet PNG path (default: reports/assets-sheet.png)")
 
-    dm = sub.add_parser("demo")
+    dm = cmd("demo", "offline golden path: workspace, plan, art, validate and ZIP in one command")
     dm.add_argument("--output", required=True, help="New workspace directory for the demo")
 
-    la = sub.add_parser("log-analyze")
-    la.add_argument("log", nargs="?")
+    la = cmd("log-analyze", "group Player.log and harmony.log.txt failures after you ran the game")
+    la.add_argument("log", nargs="?", help="Player.log path (default: the newest known location)")
     la.add_argument("--context", type=int, default=1)
     la.add_argument("--max-hits", type=int, default=200)
     la.add_argument("--harmony-log", help="Harmony log path; defaults to harmony.log.txt beside Player.log")
     la.add_argument("--redact", action="store_true", help="Redact local paths, Steam IDs, IPs and emails")
 
-    cs = sub.add_parser("csharp-scaffold")
+    cs = cmd("csharp-scaffold", "C# project against the installed game's assemblies (needs the game)")
     cs.add_argument("workspace")
-    cs.add_argument("--game")
+    cs.add_argument("--game", help="RimWorld install folder")
     cs.add_argument("--namespace")
     cs.add_argument("--harmony-dll")
     cs.add_argument("--version", dest="target_version", help="Target RimWorld version (1.6 or 1.7; defaults to forge.json)")
 
-    cb = sub.add_parser("csharp-build")
+    cb = cmd("csharp-build", "compile the scaffolded project with dotnet (needs --approve)")
     cb.add_argument("workspace")
-    cb.add_argument("--approve", action="store_true")
+    cb.add_argument("--approve", action="store_true", help="allow launching the compiler")
     cb.add_argument("--version", dest="target_version", help="Target RimWorld version (1.6 or 1.7)")
 
-    sr = sub.add_parser("stage-rollback")
+    sr = cmd("stage-rollback", "restore RimWorld/Mods to the state before the last stage")
     sr.add_argument("workspace")
-    sr.add_argument("--game")
+    sr.add_argument("--game", help="RimWorld install folder")
 
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    # Output is always JSON; --json is accepted anywhere for fleet uniformity.
+    raw = [a for a in raw if a != "--json"]
+    p = parser()
+    try:
+        args = p.parse_args(raw)
+    except UsageError as exc:
+        commands = sorted(p._subparsers._group_actions[0].choices) if p._subparsers else []
+        failure = usage_envelope(exc, commands)
+        _debug_log(raw, failure)
+        emit(failure)
+        return 2
     try:
         if args.command == "doctor":
             result = doctor(args.game)
@@ -208,14 +293,14 @@ def main(argv: list[str] | None = None) -> int:
             game = require_game(args.game)
             extra = [Path(p) for p in args.mods_root] if getattr(args, "mods_root", None) else []
             # explicit --mods-root REPLACES auto-discovery for predictability; no flag = discover everything
-            result = build_index(game, extra if extra else None, Path(args.output) if args.output else None)
+            result = build_index(game, extra if extra else None, Path(args.output) if args.output else None, active_version=args.active_version)
         elif args.command == "search":
             result = {"ok": True, "results": search_index(args.query, args.type, Path(args.index) if args.index else None, args.limit)}
         elif args.command == "inspect":
-            found = inspect_def(args.def_name, Path(args.index) if args.index else None)
+            found = inspect_def(args.def_name, Path(args.index) if args.index else None, args.type)
             result = {"ok": bool(found), "def": found}
         elif args.command == "def-blueprint":
-            result = blueprint_from_def(args.def_name, args.new_def_name, Path(args.output), Path(args.index) if args.index else None, args.package_id, args.mod_name)
+            result = blueprint_from_def(args.def_name, args.new_def_name, Path(args.output), Path(args.index) if args.index else None, args.package_id, args.mod_name, args.type)
         elif args.command == "mods-scan":
             result = scan_mods(require_game(args.game))
         elif args.command == "project-new":
@@ -229,9 +314,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "generate":
             result = apply_plan(Path(args.workspace), Path(args.plan))
         elif args.command == "validate":
-            result = validate_workspace(Path(args.workspace), Path(args.index) if args.index else None)
+            result = validate_workspace(Path(args.workspace), index_or_default(Path(args.index) if args.index else None))
         elif args.command == "build":
-            result = build_project(Path(args.workspace), Path(args.index) if args.index else None)
+            result = build_project(Path(args.workspace), index_or_default(Path(args.index) if args.index else None))
         elif args.command == "stage":
             result = stage_project(Path(args.workspace), require_game(args.game), args.approve)
         elif args.command == "art-prompts":
@@ -270,12 +355,12 @@ def main(argv: list[str] | None = None) -> int:
             result = rollback_stage(Path(args.workspace), require_game(args.game))
         else:
             raise RuntimeError(f"Unknown command: {args.command}")
-        _debug_log(sys.argv[1:], result)
+        _debug_log(raw, result)
         emit(result)
         return 0 if result.get("ok") else 2
     except (ValueError, FileNotFoundError, FileExistsError, json.JSONDecodeError) as exc:
         failure = {"ok": False, "error": str(exc), "error_type": type(exc).__name__}
-        _debug_log(sys.argv[1:], failure)
+        _debug_log(raw, failure)
         emit(failure)
         return 2
     except KeyboardInterrupt:

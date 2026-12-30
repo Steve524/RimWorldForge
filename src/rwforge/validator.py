@@ -5,7 +5,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Mapping
 
-from .indexer import dlc_stat_packs, index_status, known_def_names, known_tex_paths
+from .indexer import dlc_stat_packs, index_status, known_def_names, known_tex_paths, load_index
+from .patches import DefSource, check_operations
 from .util import DEF_NAME_RE, PACKAGE_ID_RE, read_json, write_json
 from .versions import (
     SUPPORTED_VERSIONS,
@@ -25,7 +26,6 @@ _SYNTAX_ERROR_CODES = frozenset({
     "loadfolders.parse", "loadfolders.root", "asset.manifest",
 })
 _TEX_EXTS = (".png", ".dds", ".jpg", ".jpeg", ".tga")
-_XPATH_DEFNAME_RE = re.compile(r"""defName\s*=\s*['"]([A-Za-z_][A-Za-z0-9_]*)['"]""")
 _DLC_PACKAGE_IDS = {
     "Royalty": "ludeon.rimworld.royalty",
     "Ideology": "ludeon.rimworld.ideology",
@@ -34,6 +34,8 @@ _DLC_PACKAGE_IDS = {
     "Odyssey": "ludeon.rimworld.odyssey",
 }
 _STAT_CONTAINERS = frozenset({"statBases", "equippedStatOffsets", "statOffsets", "statFactors"})
+# Tags whose text is a texture path under Textures/.
+TEXTURE_FIELDS = {"texPath", "iconPath", "uiIconPath", "wornGraphicPath"}
 
 
 def _problem(level: str, code: str, message: str, file: str | None = None, **extra: Any) -> dict[str, Any]:
@@ -167,17 +169,6 @@ def _resolve_mod_content_dirs(
     return defs_dirs, patch_dirs, tex_roots, load_warnings
 
 
-def _iter_unconditional_xpaths(elem: ET.Element, inside_findmod: bool = False):
-    cls = (elem.attrib.get("Class") or "").strip()
-    is_findmod = inside_findmod or cls.endswith("PatchOperationFindMod")
-    if elem.tag == "xpath":
-        if not is_findmod and elem.text:
-            yield elem.text
-        return
-    for child in elem:
-        yield from _iter_unconditional_xpaths(child, is_findmod)
-
-
 def validate_workspace(
     workspace: Path,
     vanilla_index: Path | None = None,
@@ -187,7 +178,8 @@ def validate_workspace(
     is_workspace, in_place_mod = _classify_target(workspace)
     source = workspace if in_place_mod else workspace / "source"
     problems: list[dict[str, Any]] = []
-    stats = {"xml_files": 0, "defs": 0, "patches": 0, "textures_referenced": 0}
+    stats = {"xml_files": 0, "defs": 0, "patches": 0, "textures_referenced": 0,
+             "patch_operations": 0, "patch_xpaths_matched": 0, "patch_xpaths_unchecked": 0}
     versions: list[str] = []
     declared_deps: set[str] = set()
     about_path = source / "About" / "About.xml"
@@ -306,13 +298,13 @@ def validate_workspace(
         rel_file = _rel(path, source)
         def_may_require = bool(node.attrib.get("MayRequire") or node.attrib.get("MayRequireAnyOf"))
         for elem in node.iter():
-            if elem.tag == "texPath" and elem.text and elem.text.strip():
+            if elem.tag in TEXTURE_FIELDS and elem.text and elem.text.strip():
                 stats["textures_referenced"] += 1
                 tex = elem.text.strip()
                 if tex.lower() not in indexed_tex and not _texture_exists(resolved_tex_roots, tex, tex_dir_cache):
-                    problems.append(_problem("warning", "texture.missing", f"No local texture found for texPath '{tex}'", rel_file, texPath=tex))
-            if has_usable_index and elem.tag in REFERENCE_FIELDS and elem.text and elem.text.strip():
-                value = elem.text.strip()
+                    problems.append(_problem("warning", "texture.missing", f"No local texture found for {elem.tag} '{tex}' (fine when it is a game texture)", rel_file, texPath=tex))
+            values = ((e.text or "").strip() for e in (elem, *elem.findall("li"))) if has_usable_index and elem.tag in REFERENCE_FIELDS else ()
+            for value in values:
                 if DEF_NAME_RE.match(value) and value.lower() not in known_defs:
                     problems.append(_problem("warning", "reference.unresolved_candidate", f"Reference-like field <{elem.tag}> points to unknown '{value}'", rel_file, value=value))
             if dlc_stats and elem.tag in _STAT_CONTAINERS:
@@ -333,6 +325,7 @@ def validate_workspace(
                             dlc=dlc_pack,
                         ))
 
+    def_source = DefSource(load_index(vanilla_index)["records"], [node for _, node in parsed_nodes]) if has_usable_index else None
     for patch_root in patch_dirs:
         for path in sorted(patch_root.rglob("*.xml")):
             stats["xml_files"] += 1
@@ -343,17 +336,10 @@ def validate_workspace(
                     problems.append(_problem("warning", "patch.root", "Patch XML normally uses <Patch> root", rel_file))
                 else:
                     stats["patches"] += sum(1 for _ in root.iter("xpath"))
-                    if has_usable_index:
-                        for xp_text in _iter_unconditional_xpaths(root):
-                            for target_dn in _XPATH_DEFNAME_RE.findall(xp_text):
-                                if target_dn.lower() not in known_defs:
-                                    problems.append(_problem(
-                                        "warning",
-                                        "patch.target_missing",
-                                        f"Patch xpath references unknown defName '{target_dn}'",
-                                        rel_file,
-                                        defName=target_dn,
-                                    ))
+                    found, counts = check_operations(root.findall("Operation"), def_source)
+                    problems.extend(_problem(level, code, message, rel_file) for level, code, message in found)
+                    for key, count in counts.items():
+                        stats[key] += count
             except ET.ParseError as exc:
                 problems.append(_problem("error", "patch.parse", str(exc), rel_file))
 

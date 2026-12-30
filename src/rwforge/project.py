@@ -4,7 +4,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .util import PACKAGE_ID_RE, ensure_dir, safe_slug, write_json
-from .versions import SUPPORTED_VERSIONS
+from .versions import SUPPORTED_VERSIONS, default_version
 
 
 def write_about(path: Path, name: str, package_id: str, author: str, description: str, versions: list[str]) -> None:
@@ -29,10 +29,17 @@ def new_project(
     description: str = "Generated with RimWorldForge.",
     workspace: Path | None = None,
     versions: list[str] | None = None,
+    game_root: Path | None = None,
 ) -> dict:
+    """Create a workspace. Without `versions` it declares one version: the given
+    (or discovered) game's version when supported, else DEFAULT_VERSION."""
     if not PACKAGE_ID_RE.match(package_id) or "." not in package_id:
         raise ValueError("packageId should be globally distinctive and contain a dot, e.g. author.modname")
-    versions = versions or ["1.6"]
+    if not versions:
+        if game_root is None:
+            from .discovery import discover_game
+            game_root = discover_game()
+        versions = [default_version(game_root)]
     unknown = [v for v in versions if v not in SUPPORTED_VERSIONS]
     if unknown:
         raise ValueError(f"Unsupported RimWorld version(s): {', '.join(unknown)}. Use {', '.join(SUPPORTED_VERSIONS)}")

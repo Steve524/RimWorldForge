@@ -52,7 +52,7 @@ becomes:
 </ThingDef>
 ```
 
-Abstract definitions use the same attribute mechanism.
+Abstract definitions use the same attribute mechanism. `ParentName` refers to the parent's `Name` attribute, not to a defName.
 
 ### Lists
 
@@ -64,13 +64,43 @@ A JSON list becomes `<li>` entries. An item can include XML attributes by using 
 ]
 ```
 
+A list whose own tag needs an attribute (`Inherit="False"` replaces the parent's list instead of appending) keeps its items under `li`:
+
+```json
+"comps": {"@Inherit": "False", "li": [{"@Class": "CompProperties_Forbiddable"}]}
+```
+
+The same tag repeated side by side is `{"_each": [first, second]}`.
+
 ### Explicit child tag
 
 If a list is not a normal `<li>` list, give an item `_tag` and the generator will use that tag.
 
 ## Patches
 
-PatchOperations are preferable to copying and overriding vanilla Defs when changing existing content. Foundation generation focuses on new Defs; patch XML can be authored directly under `source/Patches` and the validator will at least parse it. A future release should add a typed PatchOperation planner and XPath dry-run against indexed XML.
+PatchOperations are preferable to copying and overriding vanilla Defs when changing existing content. Write them in the plan's `patches` list; `generate` puts them in `source/Patches` (default file `Generated.xml`). Hand-written files there are checked the same way.
+
+```json
+"patches": [
+  {
+    "class": "PatchOperationReplace",
+    "fields": {
+      "xpath": "Defs/ThingDef[defName=\"Gun_Revolver\"]/statBases/MarketValue",
+      "value": {"MarketValue": 250}
+    }
+  },
+  {
+    "class": "PatchOperationFindMod",
+    "file": "CombatExtended.xml",
+    "fields": {
+      "mods": ["Combat Extended"],
+      "match": {"@Class": "PatchOperationAdd", "xpath": "...", "value": {"...": "..."}}
+    }
+  }
+]
+```
+
+`plan-validate` checks the operation class and its required children. With a Def index, `validate` also runs each XPath that names a defName against the indexed XML: a misspelled defName or a path that matches nothing is a warning. The game applies patches before inheritance, so a field the Def only inherits cannot be replaced there; add it instead, or patch the parent by `Defs/ThingDef[@Name="..."]`. XPaths richer than ElementTree supports, and misses of operations behind `FindMod`, `Conditional` or `Sequence`, count as `patch_xpaths_unchecked`.
 
 ## LoadFolders.xml
 

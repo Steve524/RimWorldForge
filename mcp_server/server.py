@@ -17,8 +17,7 @@ from rwforge.discovery import discover_game, doctor, player_log_path
 from rwforge.generator import apply_plan, validate_plan
 from rwforge.indexer import (
     build_index,
-    default_index_path,
-    index_status,
+    index_or_default,
     inspect_def,
     inspect_defs_batch,
     search_index_with_total,
@@ -27,6 +26,7 @@ from rwforge.logs import analyze_log
 from rwforge.project import new_project
 from rwforge.util import read_json
 from rwforge.validator import validate_workspace
+from rwforge.versions import SUPPORTED_VERSIONS
 
 
 def schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
@@ -39,12 +39,12 @@ def schema(properties: dict[str, Any], required: list[str] | None = None) -> dic
 TOOLS = [
     {
         "name": "rw_doctor",
-        "description": "Detect RimWorld 1.6/1.7, DLCs, DLLs, logs, index status.",
+        "description": "Forge health (ok), RimWorld 1.6/1.7, DLCs, logs, index status, next steps.",
         "inputSchema": schema({"game": {"type": "string"}}),
     },
     {
         "name": "rw_capabilities",
-        "description": "Capabilities and evidence tiers.",
+        "description": "Capabilities, docs_root and evidence tiers.",
         "inputSchema": schema({}),
     },
     {
@@ -52,9 +52,9 @@ TOOLS = [
         "description": "Index Core/DLC + local/Workshop Defs.",
         "inputSchema": schema({
             "game": {"type": "string"},
-            "mods_root": {"type": "string"},
+            "mods_root": {"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]},
             "output": {"type": "string"},
-            "version": {"type": "string", "enum": ["1.6", "1.7"]},
+            "version": {"type": "string", "enum": list(SUPPORTED_VERSIONS)},
         }),
     },
     {
@@ -91,6 +91,7 @@ TOOLS = [
             "author": {"type": "string"},
             "description": {"type": "string"},
             "workspace": {"type": "string"},
+            "rimworld_version": {"type": "array", "items": {"type": "string", "enum": list(SUPPORTED_VERSIONS)}},
         }, ["name", "package_id"]),
     },
     {
@@ -109,7 +110,7 @@ TOOLS = [
         "inputSchema": schema({
             "workspace": {"type": "string"},
             "index": {"type": "string"},
-            "version": {"type": "string", "enum": ["1.6", "1.7"]},
+            "version": {"type": "string", "enum": list(SUPPORTED_VERSIONS)},
             "verbose": {"type": "boolean"},
         }, ["workspace"]),
     },
@@ -150,6 +151,8 @@ _COMPACT_SEPARATORS = (",", ":")
 
 
 def _check_value(tool: str, key: str, val: Any, prop: dict[str, Any]) -> None:
+    if "anyOf" in prop:  # a string or a list of strings
+        prop = prop["anyOf"][isinstance(val, list)]
     expected = prop.get("type")
     if expected == "string":
         if not isinstance(val, str):
@@ -173,6 +176,8 @@ def _check_value(tool: str, key: str, val: Any, prop: dict[str, Any]) -> None:
         if isinstance(item_spec, dict) and item_spec.get("type") == "string":
             if not all(isinstance(x, str) for x in val):
                 raise ValueError(f"All items in '{key}' for {tool} must be strings")
+            if "enum" in item_spec and not set(val) <= set(item_spec["enum"]):
+                raise ValueError(f"Items in '{key}' for {tool} must be one of: {', '.join(item_spec['enum'])}")
     if "enum" in prop and val not in prop["enum"]:
         raise ValueError(f"Argument '{key}' for {tool} must be one of: {', '.join(map(str, prop['enum']))}")
 
@@ -268,16 +273,6 @@ def _compact_log(res: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _default_usable_index(explicit: str | None) -> Path | None:
-    if explicit:
-        return Path(explicit)
-    default = default_index_path()
-    if not default.is_file():
-        return None
-    status = index_status(path=default)
-    return default if status.get("usable") else None
-
-
 def call_tool(name: str, raw_args: Any) -> dict[str, Any]:
     a = _validate_args(name, raw_args)
     if name == "rw_doctor":
@@ -288,12 +283,10 @@ def call_tool(name: str, raw_args: Any) -> dict[str, Any]:
         root = discover_game(a.get("game"))
         if not root:
             raise FileNotFoundError("RimWorld installation not found")
-        return build_index(
-            root,
-            Path(a["mods_root"]) if a.get("mods_root") else None,
-            Path(a["output"]) if a.get("output") else None,
-            active_version=a.get("version"),
-        )
+        mods = a.get("mods_root")
+        if isinstance(mods, str):
+            mods = [mods]
+        return build_index(root, [Path(m) for m in mods] if mods else None, Path(a["output"]) if a.get("output") else None, active_version=a.get("version"))
     if name == "rw_def_search":
         verbose = bool(a.get("verbose", False))
         limit = min(100, max(1, int(a.get("limit", 15))))
@@ -345,6 +338,7 @@ def call_tool(name: str, raw_args: Any) -> dict[str, Any]:
             a.get("author", ""),
             a.get("description", "Generated with RimWorldForge."),
             Path(a["workspace"]) if a.get("workspace") else None,
+            versions=a.get("rimworld_version") or None,
         )
     if name == "rw_plan_validate":
         return validate_plan(read_json(Path(a["plan"])))
@@ -352,11 +346,11 @@ def call_tool(name: str, raw_args: Any) -> dict[str, Any]:
         return apply_plan(Path(a["workspace"]), Path(a["plan"]))
     if name == "rw_validate":
         verbose = bool(a.get("verbose", False))
-        idx = _default_usable_index(a.get("index"))
+        idx = index_or_default(Path(a["index"]) if a.get("index") else None)
         res = validate_workspace(Path(a["workspace"]), idx, active_version=a.get("version"))
         return res if verbose else _compact_validation(res)
     if name == "rw_build":
-        idx = _default_usable_index(a.get("index"))
+        idx = index_or_default(Path(a["index"]) if a.get("index") else None)
         res = build_project(Path(a["workspace"]), idx)
         if not res.get("ok") and isinstance(res.get("validation"), dict):
             res = {**res, "validation": _compact_validation(res["validation"])}
@@ -426,6 +420,10 @@ def handle(msg: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def main() -> int:
+    # MCP stdio is UTF-8; a Windows pipe would otherwise use the legacy code page.
+    for stream in (sys.stdin, sys.stdout):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     write = sys.stdout.write
     flush = sys.stdout.flush
     for raw in sys.stdin:

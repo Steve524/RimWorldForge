@@ -22,6 +22,21 @@ Thanks for taking the time to contribute! This is a personal, hobby-maintained p
 4. Open a pull request with a clear title and a description of what and why.
 5. Keep the PR scoped; reviewers will ask for changes if something is unclear.
 
+## Tests
+
+Run the offline gate before a pull request:
+
+```bash
+python -I tests/run_tests.py
+```
+
+On Windows it also runs the installer safety check (`tests/test_install_safety.ps1`).
+
+## Releasing
+
+Maintainers release by the single path in [docs/RELEASE.md](docs/RELEASE.md); it ends
+with the install step on the maintainer's PC.
+
 ## Security issues
 
 Do **not** report security problems in a public issue. See `SECURITY.md` for how to report privately.

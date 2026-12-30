@@ -39,6 +39,14 @@ The rest of this file is good defaults, not hard rules. My prompt beats anything
 - **you** = the agent reading this file. **we / maintainers** = Steven and the people building RimWorldForge. **user** = the person modding RimWorld with the forge. **agent** = the AI driving `rwforge` or the MCP server for that user.
 - **workspace** = an isolated mod project (`source/`, `plans/`, `csharp/`, `reports/`, `build/`). **plan** = the typed JSON that `generate` turns into XML. **index** = the Def index built from the installed game. Layout and reasons: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
+## CLI contract
+
+- Entry: `rwforge` (or `python -m rwforge` with `src` on the path). `rwforge capabilities` prints the matrix and `docs_root`.
+- `rwforge doctor`: `ok` is forge health. A missing game, dotnet or drifted skill copy is a `warnings` entry with `fix`; `next` lists commands.
+- `rwforge plan-validate <plan.json>` writes nothing. Then `rwforge validate <workspace>` and `rwforge build <workspace>`.
+- Output is one JSON object on stdout, compact when piped. A usage error is `{ok:false, error, fix, next}` on stdout, stderr empty, exit 2.
+- Exit codes: 0 ok, 2 failure or usage error, 130 interrupted. No prompts. `stage` and `csharp-build` act only with `--approve`.
+
 ## The three ways to hurt yourself
 
 1. **Touching a real RimWorld install.** Tests use synthetic game trees. Never point a test, demo, or experiment at the user's real `RimWorld/Mods`, `ModsConfig.xml`, or saves. Run `stage --approve` only when the developer asks.
@@ -47,7 +55,7 @@ The rest of this file is good defaults, not hard rules. My prompt beats anything
 
 ## Verifying
 
-- Run `python tests/run_tests.py` before you push. It's offline, fast, and what CI runs (Ubuntu, Python 3.12).
+- Run `python tests/run_tests.py` before you push. It's offline, fast, and what CI runs (Ubuntu and Windows).
 - If you touched `Install.ps1`, also run `powershell -NoProfile -File tests/test_install_safety.ps1`. CI does not run it.
 - For CLI behavior, run the real command on a throwaway workspace under `Workspaces/` (gitignored), e.g. `rwforge demo --output Workspaces/Demo`.
 - For art changes, open the generated PNGs at 1:1 and say what you saw. Generation is not visual proof.
@@ -58,7 +66,7 @@ The rest of this file is good defaults, not hard rules. My prompt beats anything
 - Only open a PR when the developer asks.
 - `origin` is Steven's fork; `upstream` is the original project. Target the fork unless told otherwise.
 - Fill in [the PR template](.github/PULL_REQUEST_TEMPLATE.md): what changed, why, and what you checked.
-- Behavior changes get a `CHANGELOG.md` entry. A release bumps the version in all three places: `pyproject.toml`, `src/rwforge/__init__.py`, `VERSION.txt`.
+- Behavior changes get a `CHANGELOG.md` entry. New entries go under `## Unreleased`. A release follows [RELEASE.md](docs/RELEASE.md) (`docs/RELEASE.md`) and bumps the version in `pyproject.toml`, `src/rwforge/__init__.py` and `VERSION.txt`.
 - One request is one PR.
 
 ## Documentation

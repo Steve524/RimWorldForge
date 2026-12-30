@@ -26,6 +26,11 @@ from typing import Iterable
 # discovery; this list only drives defaults and validation messages.
 SUPPORTED_VERSIONS = ("1.6", "1.7")
 
+# The version a new project declares when no installed game says otherwise:
+# the newest supported release (1.7 has been the stable Steam build since
+# 2026-12-03; PCs without Vulkan can stay on 1.6).
+DEFAULT_VERSION = SUPPORTED_VERSIONS[-1]
+
 _VERSION_RE = re.compile(r"^\s*(\d+)\.(\d+)")
 _FOLDER_VERSION_RE = re.compile(r"^(\d+)\.(\d+)$")
 
@@ -36,6 +41,19 @@ def normalize_version(text: str | None) -> str | None:
         return None
     match = _VERSION_RE.match(text)
     return f"{match.group(1)}.{match.group(2)}" if match else None
+
+
+def default_version(game_root: Path | None = None) -> str:
+    """The installed game's version when Forge supports it, else DEFAULT_VERSION."""
+    if game_root is not None:
+        for candidate in (game_root / "Version.txt", game_root / "version.txt"):
+            if candidate.is_file():
+                text = candidate.read_text(encoding="utf-8", errors="ignore").strip()
+                short = normalize_version(text.splitlines()[0] if text else None)
+                if short in SUPPORTED_VERSIONS:
+                    return short
+                break
+    return DEFAULT_VERSION
 
 
 def version_tuple(version: str | None) -> tuple[int, int]:

@@ -23,17 +23,17 @@ agent the workflow, so no giant MCP schema has to ride along every turn.
 
 - **The game as the schema.** `index` reads Core and every installed DLC through Odyssey, plus your installed and Workshop mods (versioned `1.6/`, `1.7/`, `Common/` and `LoadFolders.xml` layouts included). `search`, `inspect` and `def-blueprint` let an agent copy a real Def instead of guessing tag names.
 - **Plans that mirror XML.** A typed JSON plan becomes `About.xml`, Def XML and `LoadFolders.xml`. Nested objects become nodes, lists become `<li>`, `@` keys carry attributes.
-- **Checks before the game starts.** Static About/Def/Patch validation, duplicate defNames, texture paths, and conservative cross-references against your real game index.
+- **Checks before the game starts.** Static About/Def/Patch validation, duplicate defNames, patch XPaths that match nothing, texture paths, and conservative cross-references against your real game index.
 - **Free art to start from.** `assets-generate` draws buildings, weapons, apparel, items, icons, directional pawns and 640x360 previews with Pillow: deterministic per seed, no network, no paid API.
 - **Clean builds with receipts.** A build folder, a ZIP, a SHA-256 file manifest and a receipt that records which evidence actually exists.
 - **Approval-gated steps.** C# compile (`dotnet build`) and staging into `RimWorld/Mods` (with ownership manifest, backup and rollback) only run with `--approve`.
 - **Log diagnosis.** `log-analyze` groups `Player.log` (and 1.7's `harmony.log.txt`) failures: duplicate-exception storms, de-mangled Harmony wrappers, failure phases, optional redaction.
 
-![Terminal: rwforge 0.4.2 runs demo, which generates 7 textures (workbench, tool, four pawn directions, preview), validates with no errors or warnings and builds Forge-Demo.zip, noting it is a pipeline proof only](docs/presentation/screenshot-demo.png)
+![Terminal: rwforge runs demo, which generates 7 textures (workbench, tool, four pawn directions, preview), validates with no errors or warnings and builds Forge-Demo.zip, noting it is a pipeline proof only](docs/presentation/screenshot-demo.png)
 
 ## Install
 
-**Windows:** clone or download the [latest release](https://github.com/SenjuWoo/RimWorldForge/releases/latest) and double-click `START-HERE.bat` (or run `.\Install.ps1`). It creates `.venv`, installs the package, runs the self-tests, puts an `rwforge` launcher on your user PATH, and adds the MCP server and skill to Hermes (its own `rimworld` profile), Claude Code and Codex when it finds them. Integration is additive and never touches RimWorld files, mod lists or saves. `-DryRun` shows what it would do; `-NoAgentIntegration` installs standalone.
+**Windows:** clone or download the [latest release](https://github.com/SenjuWoo/RimWorldForge/releases/latest) and double-click `START-HERE.bat` (or run `.\Install.ps1`). It creates `.venv`, installs the package, runs the self-tests, puts an `rwforge` launcher on your user PATH, adds the MCP server and skill to Hermes (its own `rimworld` profile), and copies the skill to Claude Code and Codex when it finds them. The Claude Code MCP is opt-in (`-ClaudeMcp`), so it does not ride along in every Claude session. Integration is additive and never touches RimWorld files, mod lists or saves. `-DryRun` shows what it would do; `-NoAgentIntegration` installs standalone.
 
 **Any OS with Python 3.10+:**
 
@@ -46,7 +46,7 @@ rwforge doctor
 rwforge capabilities
 ```
 
-If discovery misses your game, set `RIMWORLD_ROOT`. Every switch, environment variable and what `Uninstall.ps1` removes: [docs/INSTALL.md](docs/INSTALL.md).
+`rwforge doctor` reports forge health; without RimWorld it still passes and lists the offline commands you can run. If discovery misses your game, set `RIMWORLD_ROOT`. New projects declare the installed game's version, or 1.7 (stable since 2026-12-03) when no game is found; pass `--rimworld-version 1.6` for PCs that stay on 1.6. Agents start at [AGENTS.md](AGENTS.md). Every switch, environment variable and what `Uninstall.ps1` removes: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## A two-minute tour
 
@@ -80,11 +80,11 @@ The procedural generator's output, combined by `assets-sheet` into one review im
 | Need | Command |
 |---|---|
 | Health check, machine-readable capability matrix | `rwforge doctor` · `rwforge capabilities` |
-| Index the game, DLC and installed/Workshop mods | `rwforge index [--mods-root DIR]` |
+| Index the game, DLC and installed/Workshop mods | `rwforge index [--mods-root DIR] [--version 1.6\|1.7]` |
 | Find and read real Defs | `rwforge search <term> [--type ThingDef]` · `inspect <defName>` |
 | Clone a Def into an editable plan | `rwforge def-blueprint <def> <newDef> --output plan.json` |
 | Which frameworks are installed (HAR, Harmony, VEF, RJW, HugsLib, ...) | `rwforge mods-scan` |
-| New isolated workspace | `rwforge project-new <name> --package-id <id> [--rimworld-version 1.6\|1.7]` |
+| New isolated workspace | `rwforge project-new <name> --package-id <id> [--rimworld-version 1.6\|1.7]` (default: installed game, else 1.7) |
 | Plan to XML, then check | `rwforge plan-validate <plan>` · `generate <ws> <plan>` · `validate <ws>` |
 | Art | `rwforge assets-generate <ws> [--seed S]` · `assets-sheet <ws>` · `art-prompts <ws>` |
 | Package | `rwforge build <ws>` |
@@ -125,7 +125,7 @@ More: [ARCHITECTURE](docs/ARCHITECTURE.md) · [AGENT-WORKFLOW](docs/AGENT-WORKFL
 python tests/run_tests.py
 ```
 
-34 offline tests run on every push: indexing (versioned mod layouts, `LoadFolders.xml` conditions, Workshop discovery), plan generation, validation, builds, log analysis and redaction, C# scaffolds for both versions, staging with backup and rollback, procedural art and the demo. They use synthetic game trees. The screenshots above are real runs of the installed CLI; no RimWorld install was available for them, so `index`, `search` and `inspect` against a live game are not pictured.
+The offline suite runs on every push, on Ubuntu and Windows: indexing (versioned mod layouts, `LoadFolders.xml` conditions, Workshop discovery), plan generation, validation, builds, log analysis and redaction, C# scaffolds for both versions, staging with backup and rollback, procedural art and the demo, the doctor and usage-error contract, the MCP protocol, the release ZIP and the installer's dry run. They use synthetic game trees. The screenshots above are real runs of the installed CLI; no RimWorld install was available for them, so `index`, `search` and `inspect` against a live game are not pictured.
 
 ## Roadmap
 

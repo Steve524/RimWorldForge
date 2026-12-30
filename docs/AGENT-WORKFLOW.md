@@ -1,6 +1,9 @@
 # Agent workflow
 
-This is the default operating loop for an AI agent using RimWorldForge.
+The CLI contract (output, exit codes, usage errors, the doctor / plan-validate /
+validate trio) lives in [`AGENTS.md`](../AGENTS.md). The step-by-step default
+sequence lives in the skill, [`skills/rimworld-forge/SKILL.md`](../skills/rimworld-forge/SKILL.md).
+This page adds the routing detail behind those steps.
 
 ## Golden path first
 
@@ -9,13 +12,7 @@ If the user asks for a complete mod and the local toolchain is unproven, run
 art locally, validates it and builds a ZIP. Then replace the demo plan with the
 real design. This proves the install before spending tokens on content.
 
-## Before authoring
-
-1. Run `rw_doctor` / `rwforge doctor`.
-2. Run or refresh the Def index if the game path/build/DLC set changed.
-3. Search two to five semantically close vanilla/DLC examples.
-4. Inspect at least one exact source Def before inventing an unfamiliar field or parent.
-5. Decide the least-powerful implementation surface that can express the feature.
+## Choosing the surface
 
 Preferred order:
 
@@ -47,35 +44,7 @@ Try `CompProperties`, `DefModExtension`, jobs, abilities or framework facilities
 
 ## Art
 
-Create an asset manifest before generating images. The manifest defines role, target path, transparency, directions, framing and symmetry constraints. Generate game assets individually, not as a sticker sheet.
-
-If no paid image model is available, use the free local generator:
-
-```text
-rwforge assets-generate <workspace>
-rwforge assets-sheet <workspace>
-```
-
-It draws buildings, weapons, apparel, items, icons, directional pawns and
-previews with Pillow. `assets-sheet` combines them into one labelled image.
-Inspect the PNGs at 1:1; generation is not visual proof.
-
-After assets land, run validation again. Then test in-game at the actual draw scale.
-
-## Build and test
-
-1. `plan-validate`
-2. `generate`
-3. `assets-generate` when the plan declares art
-4. `validate --index <real index>`
-5. optional `csharp-build --approve`
-6. `build`
-7. `stage --approve` only after the user intends to test
-8. user launches RimWorld and enables the mod
-9. `log-analyze`
-10. repair and repeat
-
-Do not claim success before the evidence tier required by the user's request exists.
+Create an asset manifest before generating images. The manifest defines role, target path, transparency, directions, framing and symmetry constraints. Generate game assets individually, not as a sticker sheet. The free local generator (`assets-generate`, `assets-sheet`) is described in the skill and in [ART-PIPELINE.md](ART-PIPELINE.md). Inspect the PNGs at 1:1; generation is not visual proof. After assets land, run validation again, then test in game at the actual draw scale.
 
 ## What to report
 
@@ -88,4 +57,4 @@ A concise result should state:
 - whether gameplay/visuals were tested
 - unresolved warnings and asset requirements
 
-That makes a weak model useful instead of merely confident.
+Do not claim success before the evidence tier required by the user's request exists.

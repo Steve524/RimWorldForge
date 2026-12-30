@@ -55,8 +55,8 @@ Current checks:
 - target-version declaration
 - XML parseability
 - `<Defs>` root structure
-- duplicate and malformed defNames
-- Patch XML parseability
+- duplicate (per Def type) and malformed defNames
+- PatchOperation class, required children and XPath form; with an index, a dry run of each XPath that names a defName
 - local texture-path presence
 - declared asset presence
 - LoadFolders.xml version blocks and folder existence

@@ -1,0 +1,54 @@
+{
+  "schema": 1,
+  "owner": "rimworld-forge",
+  "upstreams": [
+    {
+      "id": "pillow",
+      "kind": "pypi",
+      "source": "Pillow",
+      "tested": "10",
+      "adopt": "pyproject.toml",
+      "note": "Range pin (>=10); lower bound recorded as tested."
+    },
+    {
+      "id": "rimworld-game",
+      "kind": "manual",
+      "source": "RimWorld (Ludeon Studios)",
+      "tested": "1.7",
+      "adopt": "docs/REFERENCE.md",
+      "note": "Targets 1.6 and 1.7; build shows in the game's version label and rwforge doctor."
+    },
+    {
+      "id": "harmony",
+      "kind": "github-release",
+      "source": "pardeike/Harmony",
+      "tested": "2.4.3",
+      "adopt": "docs/REFERENCE.md",
+      "note": "Documented for 1.6 (3.x for 1.7, shipped via pardeike/HarmonyRimWorld); not vendored, supplied by the mod project."
+    },
+    {
+      "id": "humanoid-alien-races",
+      "kind": "manual",
+      "source": "https://github.com/erdelf/AlienRaces",
+      "tested": "unpinned",
+      "adopt": "knowledge/SOURCES.md",
+      "note": "Optional framework, never vendored; About.xml declares 1.6 support."
+    },
+    {
+      "id": "hermes-cli",
+      "kind": "manual",
+      "source": "Hermes agent CLI (hermes command)",
+      "tested": "1.0.4",
+      "adopt": "QUALITY.md",
+      "note": "Install.ps1 probes 'hermes mcp add --help'; version shows in 'hermes --version'."
+    },
+    {
+      "id": "dotnet-sdk",
+      "kind": "manual",
+      "source": "https://dotnet.microsoft.com/download",
+      "tested": "unpinned",
+      "adopt": "docs/REFERENCE.md",
+      "note": "Targets net472 for 1.6 and net10.0 for 1.7; version shows in dotnet --version and rwforge doctor."
+    }
+  ]
+}

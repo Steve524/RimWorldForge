@@ -37,8 +37,9 @@ Recommended fields in `ASSETS-NEEDED.json`:
 
 ## Free procedural generator
 
-Forge can draw a starting asset locally with Pillow. This is the default when no
-image model is available or when the user wants a 100% free, offline path.
+Forge can draw a placeholder locally with Pillow, so a mod loads before its art is
+done. Final art comes from the best image or drawing route on the machine; save it at
+the manifest `target` and the generator leaves it alone (no `--force`).
 
 ```text
 rwforge assets-generate Workspaces/MyMod

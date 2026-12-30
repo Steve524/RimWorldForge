@@ -1,0 +1,32 @@
+{
+ "schema": 1,
+ "id": "rimworld-forge",
+ "entry": {
+  "title": "RimWorldForge",
+  "repository": "https://github.com/SenjuWoo/RimWorldForge",
+  "install": {
+   "kind": "release_zip",
+   "asset": "RimWorldForge-*.zip",
+   "entrypoint": "Install.ps1"
+  },
+  "update": {
+   "entrypoint": null,
+   "note": "releases only; no owner-supplied updater"
+  },
+  "doctor": {
+   "entrypoint": ["python", "-m", "rwforge", "doctor", "--json"],
+   "cwd": "src"
+  },
+  "markers": ["pyproject.toml", "src/rwforge/__init__.py"],
+  "launchers": [".venv/Scripts/rwforge.exe"],
+  "capabilities": {
+   "cli": "rwforge",
+   "mcp": "rimworld profile; Claude Code only with Install.ps1 -ClaudeMcp",
+   "skills": ["rimworld-*"],
+   "gui": false
+  },
+  "requires": ["RimWorld 1.6 or 1.7 for game-aware commands (offline commands work without it)"],
+  "platforms": ["windows"],
+  "notes": "Doctor ok is forge health; a missing game is a warning. Uses a dedicated Hermes profile; its MCP must not be enabled globally."
+}
+}

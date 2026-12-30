@@ -32,10 +32,10 @@ def read_json(path: Path) -> Any:
         return json.load(f)
 
 
-def write_json(path: Path, value: Any) -> None:
+def write_json(path: Path, value: Any, sort_keys: bool = True) -> None:
     ensure_dir(path.parent)
     with path.open("w", encoding="utf-8", newline="\n") as f:
-        json.dump(value, f, indent=2, ensure_ascii=False, sort_keys=True)
+        json.dump(value, f, indent=2, ensure_ascii=False, sort_keys=sort_keys)
         f.write("\n")
 
 

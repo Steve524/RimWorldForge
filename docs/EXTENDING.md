@@ -37,18 +37,9 @@ The highest-value validator upgrade is a small C# helper that loads metadata fro
 
 Combine this with vanilla XML observations. The result lets Forge distinguish a typo from an unknown-but-framework-provided extension.
 
-## PatchOperation engine
+## PatchOperation checks
 
-A typed PatchOperation planner should support a bounded subset first:
-
-- Add
-- Replace
-- Remove
-- Sequence
-- FindMod
-- Conditional
-
-Then dry-run XPath against an indexed XML snapshot. Do not pretend this exactly reproduces RimWorld's patch loader until parity is tested.
+`src/rwforge/patches.py` holds the operation table (class and required children), the shape check and the XPath dry run. The dry run evaluates raw indexed XML one operation at a time; it does not replay load order or earlier patches, and it says `unchecked` rather than guess. Extend the table when the game adds an operation class.
 
 ## Runtime harness
 
