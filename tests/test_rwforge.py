@@ -78,6 +78,12 @@ class AboutAndAbstractTests(unittest.TestCase):
 
 
 class ForgeTests(unittest.TestCase):
+    def test_plan_files_stay_inside_the_mod(self):
+        for bad in ("../../x.xml", "/etc/x.xml", "C:x.xml", "a\\..\\..\\x.xml"):
+            plan = {"schema": 1, "mod": {"name": "M", "packageId": "a.m"}, "defs": [{"type": "ThingDef", "file": bad, "fields": {"defName": "A"}}],
+                    "patches": [{"class": "PatchOperationRemove", "file": bad, "fields": {"xpath": "Defs/ThingDef"}}]}
+            self.assertEqual(sum("must be a relative path" in e for e in validate_plan(plan)["errors"]), 2, bad)
+
     def test_duplicate_defname_is_per_def_type(self):
         def plan(second):
             return {"schema": 1, "mod": {"name": "X", "packageId": "a.b"},

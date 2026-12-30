@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import xml.etree.ElementTree as ET
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .patches import check_shape, walk
@@ -106,6 +106,12 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
         for op, _ in walk(_operation(ET.Element("Patch"), item)):
             for level, _code, message in check_shape(op):
                 (errors if level == "error" else warnings).append(f"patches[{i}]: {message}")
+    for key, items in (("defs", defs), ("patches", patches)):
+        for i, item in enumerate(items):
+            name = item.get("file") if isinstance(item, dict) else None
+            # Windows rules also catch every POSIX form: a root, a drive, or a step up.
+            if name and (not isinstance(name, str) or PureWindowsPath(name).anchor or ".." in PureWindowsPath(name).parts):
+                errors.append(f"{key}[{i}].file must be a relative path inside the mod, without '..': {name}")
     assets = plan.get("assets", [])
     if assets is not None and not isinstance(assets, list):
         errors.append("plan.assets must be a list")

@@ -120,18 +120,20 @@ def dry_run(xpath: str, defs: DefSource) -> tuple[str, str | None]:
     names = [a or b for a, b in _DEF_NAME.findall(xpath)]
     if not names:
         return "unchecked", None
-    nodes: list[ET.Element] = []
-    for name in names:
-        found = defs.nodes(name)
-        if not found:
-            near = defs.spelled(name)
-            return "unknown_def", f"XPath names defName '{name}', which is not in the index" + (f"; did you mean '{near}'?" if near and near != name else "")
-        nodes.extend(found)
     relative = re.sub(r"^/?(?:Defs|\*)/", "", xpath.strip())
     if relative.startswith("//"):
         relative = "." + relative
     if relative.startswith("/") or _BEYOND_ELEMENTTREE.search(re.sub(r"\"[^\"]*\"|'[^']*'", "", relative)):
         return "unchecked", None
+    nodes: list[ET.Element] = []
+    for name in names:
+        found = defs.nodes(name)
+        if not found and name in defs.records:
+            return "unchecked", None  # indexed, but its file is gone or unreadable now
+        if not found:
+            near = defs.spelled(name)
+            return "unknown_def", f"XPath names defName '{name}', which is not in the index" + (f"; did you mean '{near}'?" if near and near != name else "")
+        nodes.extend(found)
     root = ET.Element("Defs")
     root.extend(nodes)
     try:

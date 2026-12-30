@@ -382,7 +382,7 @@ def doctor(explicit: str | None = None) -> dict:
         forge["ok"],
         forge=forge,
         game_found=True,
-        game_ready=forge["ok"] and forge["index_present"],
+        game_ready=forge["ok"] and not idx["stale"],
         root=str(root),
         version=game_version(root),
         version_short=short,

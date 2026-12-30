@@ -834,6 +834,7 @@ def _lookup_parent(cached: _CachedIndex, parent_lower: str, def_type: str | None
         for r in matches:
             if (r.get("def_type") or "").lower() == dt_l:
                 return r
+        return None  # a Name only serves Defs of its own type
     return matches[0]
 
 
