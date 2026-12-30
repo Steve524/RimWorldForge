@@ -11,9 +11,11 @@ import os
 import random
 import re
 import string
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -27,6 +29,7 @@ for p in (str(SRC), str(MCP)):
 os.environ.setdefault("RIMWORLD_FORGE_OFFLINE", "1")
 
 import server as mcp_server  # noqa: E402
+from rwforge import indexer  # noqa: E402
 from rwforge.builder import stage_project  # noqa: E402
 from rwforge.generator import validate_plan  # noqa: E402
 from rwforge.indexer import build_index, inspect_def, search_index  # noqa: E402
@@ -518,6 +521,165 @@ class PropertyAndInvariantTests(unittest.TestCase):
             or_hits, or_total = search_index_with_total("steel|sand", def_type="TerrainDef", index_path=idx, limit=10, compact=True)
             self.assertEqual(or_total, 2)
             self.assertEqual({h["def_name"] for h in or_hits}, {"PlasteelTile", "Sand"})
+
+    def test_prop_incremental_index_equals_full_rebuild(self):
+        rng = random.Random(777)
+        clock = [1_600_000_000]
+        packs = ["Data/Core/Defs", "Data/Royalty/Defs"]
+        mod_dirs = [f"{r}/{m}/{d}" for r in ("Mods", "Extra") for m in ("A", "B") for d in ("Defs", "Common/Defs", "1.6/Defs", "1.7/Defs")] + ["Mods/A/Opt/Defs"]
+
+        def body() -> str:
+            if rng.random() < 0.1:
+                return rng.choice(["<Defs><ThingDef>", "", "<Patch/>"])  # broken, empty, not Defs
+            defs = "".join(
+                f'<{t}><defName>N{rng.randint(10, 30)}</defName><label>\u00e9{rng.randint(0, 9)}</label>'
+                f"<texPath>T/{rng.randint(0, 20)}</texPath><thingClass>C{rng.randint(0, 5)}</thingClass></{t}>"
+                for t in rng.choices(["ThingDef", "StatDef"], k=rng.randint(0, 3))
+            )
+            return f'<Defs><ThingDef Name="B{rng.randint(0, 5)}" Abstract="True"/>{defs}</Defs>'
+
+        def write(path: Path, text: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            clock[0] += 1
+            os.utime(path, (clock[0], clock[0]))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "RimWorld"
+            config = Path(td) / "ModsConfig.xml"
+            live, fresh = Path(td) / "live.json", Path(td) / "fresh.json"
+            state = {"version": "1.7", "roots": [root / "Mods", root / "Extra"]}
+
+            def pick() -> Path | None:
+                found = sorted(p for p in root.rglob("*.xml") if p.name != "LoadFolders.xml")
+                return rng.choice(found) if found else None
+
+            def new_path() -> Path:
+                return root / rng.choice(packs + mod_dirs) / f"F{rng.randint(0, 19)}.xml"
+
+            def edit() -> None:
+                common = ["add", "add", "change", "same_size", "delete", "rename", "rename", "swap", "dir"]
+                kind = rng.choice(common * 2 + ["mods", "folders", "version", "roots", "corrupt", "old"])
+                path = pick()
+                if kind == "add":
+                    write(new_path(), body())
+                elif kind == "change" and path:
+                    write(path, body())
+                elif kind == "same_size" and path:
+                    write(path, re.sub(r"N\d\d", lambda _: f"N{rng.randint(10, 99)}", path.read_text(encoding="utf-8")))
+                elif kind == "delete" and path:
+                    path.unlink()
+                elif kind == "rename" and path:
+                    target = new_path()
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    os.replace(path, target)  # keeps the old mtime
+                elif kind == "swap" and path and (other := pick()) and other != path:
+                    spare = Path(td) / "spare"
+                    os.replace(path, spare)
+                    os.replace(other, path)
+                    os.replace(spare, other)
+                elif kind == "dir":
+                    mod = root / rng.choice(["Mods", "Extra"]) / rng.choice("AB")
+                    if mod.exists():
+                        target = mod.with_name(rng.choice("ABC"))
+                        if not target.exists():
+                            mod.rename(target)
+                elif kind == "mods":
+                    ids = "".join(f"<li>{i}</li>" for i in ("x", "y") if rng.random() < 0.5)
+                    config.write_text(f"<ModsConfigData><activeMods>{ids}</activeMods></ModsConfigData>", encoding="utf-8")
+                    if rng.random() < 0.2:
+                        config.unlink()
+                elif kind == "folders":
+                    loader = root / "Mods" / "A" / "LoadFolders.xml"
+                    items = "".join(rng.sample(["<li>/</li>", "<li>1.7</li>", '<li IfModActive="x">Opt</li>', "<li>Common</li>"], k=rng.randint(1, 4)))
+                    write(loader, f"<loadFolders><v1.7>{items}</v1.7></loadFolders>")
+                    if rng.random() < 0.3:
+                        loader.unlink()
+                elif kind == "version":
+                    state["version"] = rng.choice(["1.6", "1.7"])
+                elif kind == "roots":
+                    state["roots"] = rng.choice([[], [root / "Mods"] * 2, [root / "Mods", root / "Extra"], [root / "Extra", root / "Mods"]])
+                elif kind == "corrupt" and live.exists():
+                    raw = bytearray(live.read_bytes())
+                    if rng.random() < 0.3:
+                        raw = raw[: rng.randint(0, len(raw))]
+                    elif raw:
+                        raw[rng.randrange(len(raw))] = rng.randint(32, 126)  # may still be valid JSON
+                    live.write_bytes(raw)
+                elif kind == "old" and live.exists():
+                    try:
+                        old = json.loads(live.read_bytes())
+                    except ValueError:
+                        return
+                    old.pop("files", None)
+                    old.pop("seal", None)
+                    old["records"] = old["records"][:1]
+                    live.write_text(json.dumps(old), encoding="utf-8")
+
+            parsed: list[Path] = []
+            real_read = indexer._read_defs
+
+            def spy(path: Path, pack: str):
+                parsed.append(path)
+                return real_read(path, pack)
+
+            for _ in range(60):
+                write(new_path(), body())
+            full = reused = 0
+            env = {"RWFORGE_MODS_CONFIG": str(config)}
+            # Every file here was written moments ago, so switch the "still being edited" guard off.
+            with unittest.mock.patch.dict(os.environ, env), \
+                    unittest.mock.patch.object(indexer, "_MTIME_SETTLE_NS", -(10**15)), \
+                    unittest.mock.patch.object(indexer, "_read_defs", spy):
+                for step in range(80):
+                    for _ in range(rng.randint(0, 3)):
+                        edit()
+                    fresh.unlink(missing_ok=True)
+                    args = {"include_mods": state["roots"], "active_version": state["version"]}
+                    parsed.clear()
+                    build_index(root, output=live, **args)
+                    reused -= len(parsed)
+                    parsed.clear()
+                    build_index(root, output=fresh, **args)
+                    reused += len(parsed)
+                    full += len(parsed)
+                    self.assertEqual(live.read_bytes(), fresh.read_bytes(), f"step {step}")
+            self.assertGreater(reused, full // 2)  # the incremental path really ran
+
+    def test_index_rereads_file_edited_right_after_a_build(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, idx = Path(td) / "RimWorld", Path(td) / "i.json"
+            path = root / "Data" / "Core" / "Defs" / "D.xml"
+            path.parent.mkdir(parents=True)
+            path.write_text("<Defs><ThingDef><defName>Aaa</defName></ThingDef></Defs>", encoding="utf-8")
+            st = path.stat()
+            build_index(root, include_mods=[], output=idx)
+            # Same size and same timestamp: a coarse filesystem clock can do this for real.
+            path.write_text("<Defs><ThingDef><defName>Bbb</defName></ThingDef></Defs>", encoding="utf-8")
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+            build_index(root, include_mods=[], output=idx)
+            self.assertIsNotNone(inspect_def("Bbb", idx))
+            self.assertIsNone(inspect_def("Aaa", idx))
+
+    def test_index_survives_processes_indexing_at_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            root, idx = Path(td) / "RimWorld", Path(td) / "i.json"
+            defs = root / "Data" / "Core" / "Defs"
+            defs.mkdir(parents=True)
+            for n in range(40):
+                (defs / f"D{n}.xml").write_text(f"<Defs><ThingDef><defName>N{n}</defName></ThingDef></Defs>", encoding="utf-8")
+            code = (
+                "import sys; from pathlib import Path; from rwforge.indexer import build_index\n"
+                "for _ in range(8): build_index(Path(sys.argv[1]), include_mods=[], output=Path(sys.argv[2]))"
+            )
+            env = {**os.environ, "PYTHONPATH": str(SRC)}
+            procs = [subprocess.Popen([sys.executable, "-c", code, str(root), str(idx)], env=env, stderr=subprocess.PIPE) for _ in range(4)]
+            for proc in procs:
+                _, err = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, err.decode(errors="replace"))
+            data = json.loads(idx.read_bytes())
+            self.assertEqual([r["def_name"] for r in data["records"]], [f"N{n}" for n in sorted(range(40), key=lambda n: f"D{n}.xml")])
+            self.assertEqual(list(Path(td).glob(".defs-index-*")), [])
 
     def test_log_bare_cr_alternating_counts_and_redacted_notes(self):
         with tempfile.TemporaryDirectory() as td:

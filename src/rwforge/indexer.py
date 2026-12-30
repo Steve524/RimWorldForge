@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -29,6 +31,9 @@ CAMEL_RE = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\d|\b)|\d+")
 _DEFAULT_INDEX_NAME = "defs-index.json"
 _MAX_INDEX_CACHE = 8
 _MAX_XML_CACHE_FILES = 256
+# A file edited this close to a build may change again without its timestamp moving.
+_MTIME_SETTLE_NS = 3_000_000_000
+_SEAL_KEY = b',"seal":'
 _CLASS_TAGS = frozenset({
     "thingClass",
     "workerClass",
@@ -74,8 +79,7 @@ class _CachedIndex:
         "known_names",
         "known_tex_paths",
         "dlc_stats",
-        "token_postings",
-        "search_meta",
+        "_search",
     )
 
     def __init__(self, mtime_ns: int, size: int, data: dict[str, Any]) -> None:
@@ -89,11 +93,34 @@ class _CachedIndex:
         by_def_name: dict[str, list[dict[str, Any]]] = {}
         by_xml_name: dict[str, list[dict[str, Any]]] = {}
         known_names: set[str] = set()
+        for rec in records:
+            dn_l = (rec.get("def_name") or "").lower()
+            xn_l = (rec.get("xml_name") or "").lower()
+            if dn_l:
+                by_def_name.setdefault(dn_l, []).append(rec)
+                known_names.add(dn_l)
+            if xn_l:
+                by_xml_name.setdefault(xn_l, []).append(rec)
+                known_names.add(xn_l)
+
+        self.by_def_name = by_def_name
+        self.by_xml_name = by_xml_name
+        self.known_names = frozenset(known_names)
+        raw_tex = data.get("tex_paths")
+        self.known_tex_paths = frozenset(t.lower() for t in raw_tex if isinstance(t, str)) if isinstance(raw_tex, list) else frozenset()
+        raw_dlc = data.get("dlc_stats")
+        dlc_map = {k.lower(): v for k, v in raw_dlc.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_dlc, dict) else {}
+        self.dlc_stats: Mapping[str, str] = MappingProxyType(dlc_map)
+        self._search: tuple[dict[str, frozenset[int]], list[tuple[str, str, str, str, str, str, frozenset[str]]]] | None = None
+
+    def search_tables(self) -> tuple[dict[str, frozenset[int]], list[tuple[str, str, str, str, str, str, frozenset[str]]]]:
+        """Token postings and per-record search text, built on the first search only."""
+        if self._search is not None:
+            return self._search
         token_postings_tmp: dict[str, list[int]] = {}
         # (dn_l, xn_l, lb_l, dt_l, sp_l, cls_l, idx_toks)
         search_meta: list[tuple[str, str, str, str, str, str, frozenset[str]]] = []
-
-        for idx, rec in enumerate(records):
+        for idx, rec in enumerate(self.records):
             dn = rec.get("def_name") or ""
             xn = rec.get("xml_name") or ""
             lb = rec.get("label") or ""
@@ -107,12 +134,6 @@ class _CachedIndex:
             lb_l = lb.lower()
             dt_l = dt.lower()
             sp_l = sp.lower()
-            if dn_l:
-                by_def_name.setdefault(dn_l, []).append(rec)
-                known_names.add(dn_l)
-            if xn_l:
-                by_xml_name.setdefault(xn_l, []).append(rec)
-                known_names.add(xn_l)
             hay_raw = f"{dn} {xn} {lb} {dt} {sp} {cls_raw}"
             hay = hay_raw.lower()
             camel_toks = (t.lower() for t in CAMEL_RE.findall(hay_raw))
@@ -125,16 +146,8 @@ class _CachedIndex:
                     bucket.append(idx)
             search_meta.append((dn_l, xn_l, lb_l, dt_l, sp_l, cls_l, idx_toks))
 
-        self.by_def_name = by_def_name
-        self.by_xml_name = by_xml_name
-        self.known_names = frozenset(known_names)
-        raw_tex = data.get("tex_paths")
-        self.known_tex_paths = frozenset(t.lower() for t in raw_tex if isinstance(t, str)) if isinstance(raw_tex, list) else frozenset()
-        raw_dlc = data.get("dlc_stats")
-        dlc_map = {k.lower(): v for k, v in raw_dlc.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(raw_dlc, dict) else {}
-        self.dlc_stats: Mapping[str, str] = MappingProxyType(dlc_map)
-        self.token_postings = {tok: frozenset(idxs) for tok, idxs in token_postings_tmp.items()}
-        self.search_meta = search_meta
+        self._search = ({tok: frozenset(idxs) for tok, idxs in token_postings_tmp.items()}, search_meta)
+        return self._search
 
 
 _INDEX_CACHE: dict[str, _CachedIndex] = {}
@@ -170,8 +183,8 @@ def _get_cached_index(path: Path | None = None) -> _CachedIndex:
     cached = _INDEX_CACHE.get(key)
     if cached is not None and cached.mtime_ns == st.st_mtime_ns and cached.size == st.st_size:
         return cached
-    with target.open("r", encoding="utf-8") as f:
-        data = json.load(f)
+    # Read in one go: on Windows an open handle blocks another process replacing the index.
+    data = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("records"), list):
         raise ValueError(f"Invalid Def index format in {target}: missing 'records' list")
     cached = _CachedIndex(st.st_mtime_ns, st.st_size, data)
@@ -383,6 +396,58 @@ def _record_to_dict(rec: DefRecord) -> dict[str, Any]:
     return d
 
 
+def _parse_files(work: list[tuple[Path, str]]) -> Iterable[tuple[list[DefRecord], list[dict[str, str]], set[str]]]:
+    if len(work) < 16:
+        return (_read_defs(path, pack) for path, pack in work)
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+        return iter(list(pool.map(lambda item: _read_defs(*item), work)))
+
+
+def _seal(body: bytes) -> str:
+    """Hash of this file plus the index text: new parsing code or a damaged index both change it."""
+    return hashlib.sha256(Path(__file__).read_bytes() + body).hexdigest()
+
+
+def _file_stamp(path: Path) -> list[int] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return [st.st_mtime_ns, st.st_ctime_ns, st.st_size]
+
+
+def _reusable_files(index: Path) -> dict[tuple[str, str], tuple[list[int], list[dict[str, Any]], list[str]]]:
+    """Parsed files from the previous index: (path, pack) -> (stamp, records, tex paths).
+
+    A missing, older or damaged index has no matching seal and returns {}: a full build.
+    """
+    try:
+        body, _, tail = index.read_bytes().rpartition(_SEAL_KEY)
+        if tail != f'"{_seal(body)}"}}\n'.encode():
+            return {}
+    except OSError:
+        return {}
+    data = json.loads(body + b"}")
+    reusable: dict[tuple[str, str], tuple[list[int], list[dict[str, Any]], list[str]]] = {}
+    start = 0
+    for path, pack, stamp, count, tex in data["files"]:
+        if stamp is not None:
+            reusable[path, pack] = (stamp, data["records"][start : start + count], tex)
+        start += count
+    return reusable
+
+
+def _replace_index(tmp_path: Path, destination: Path) -> None:
+    """os.replace, waiting out another process that is reading or replacing the index (Windows)."""
+    for _ in range(100):
+        try:
+            os.replace(tmp_path, destination)
+            return
+        except PermissionError:
+            time.sleep(0.02)
+    os.replace(tmp_path, destination)
+
+
 def build_index(
     game_root: Path,
     include_mods: list[Path] | Path | None = None,
@@ -419,38 +484,44 @@ def build_index(
                 for path in _iter_xml_files(defs_dir):
                     work.append((path, pack_name))
 
-    records: list[DefRecord] = []
+    destination = output or (ensure_dir(state_root() / "indexes") / _DEFAULT_INDEX_NAME)
+    ensure_dir(destination.parent)
+    reusable = _reusable_files(destination)
+    settled_before = time.time_ns() - _MTIME_SETTLE_NS
+
+    records: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     all_tex: set[str] = set()
-    if len(work) >= 16:
-        workers = min(8, os.cpu_count() or 4)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for found, bad, tex in pool.map(lambda item: _read_defs(item[0], item[1]), work):
-                records.extend(found)
-                errors.extend(bad)
-                if tex:
-                    all_tex.update(tex)
-    else:
-        for path, pack_name in work:
-            found, bad, tex = _read_defs(path, pack_name)
-            records.extend(found)
+    files: list[list[Any]] = []
+    # Stamp first, parse second: an edit in between leaves an old stamp, so the next build re-reads it.
+    stamps = [_file_stamp(path) for path, _ in work]
+    hits = [reusable.get((str(path), pack)) for path, pack in work]
+    hits = [hit if hit and hit[0] == stamp else None for hit, stamp in zip(hits, stamps)]
+    parsed = _parse_files([item for item, hit in zip(work, hits) if hit is None])
+    for (path, pack_name), stamp, hit in zip(work, stamps, hits):
+        if hit is not None:
+            _, found, tex = hit
+        else:
+            defs, bad, tex_set = next(parsed)
+            found, tex = [_record_to_dict(rec) for rec in defs], sorted(tex_set)
             errors.extend(bad)
-            if tex:
-                all_tex.update(tex)
+            if bad or (stamp and max(stamp[:2]) >= settled_before):
+                stamp = None  # never reuse a failed read or a file still being edited
+        records.extend(found)
+        all_tex.update(tex)
+        files.append([str(path), pack_name, stamp, len(found), tex])
 
     core_stats = {
-        r.def_name.lower()
+        r["def_name"].lower()
         for r in records
-        if r.def_type == "StatDef" and r.def_name and r.source_pack == "Core"
+        if r["def_type"] == "StatDef" and r["def_name"] and r["source_pack"] == "Core"
     }
     dlc_stats: dict[str, str] = {}
     for r in records:
-        if r.def_type == "StatDef" and r.def_name and r.source_pack in _DLC_ONLY_PACKS:
-            if r.def_name.lower() not in core_stats:
-                dlc_stats[r.def_name] = r.source_pack
+        if r["def_type"] == "StatDef" and r["def_name"] and r["source_pack"] in _DLC_ONLY_PACKS:
+            if r["def_name"].lower() not in core_stats:
+                dlc_stats[r["def_name"]] = r["source_pack"]
 
-    destination = output or (ensure_dir(state_root() / "indexes") / _DEFAULT_INDEX_NAME)
-    ensure_dir(destination.parent)
     payload = {
         "schema": INDEX_SCHEMA,
         "game_root": str(game_root),
@@ -461,16 +532,19 @@ def build_index(
         "warnings": warnings,
         "tex_paths": sorted(all_tex),
         "dlc_stats": dlc_stats,
-        "records": [_record_to_dict(r) for r in records],
+        "records": records,
+        # What each file contributed to "records", in order, so the next build can reuse it.
+        "files": files,
     }
     # Atomic write via sibling temp file so concurrent readers never see partial JSON.
     fd, tmp_name = tempfile.mkstemp(prefix=".defs-index-", suffix=".tmp", dir=str(destination.parent))
     tmp_path = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-            f.write("\n")
-        os.replace(tmp_path, destination)
+        with os.fdopen(fd, "wb") as f:
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")[:-1]
+            f.write(body + _SEAL_KEY + f'"{_seal(body)}"}}\n'.encode())
+        st = tmp_path.stat()  # ours, even if another process replaces the index right after us
+        _replace_index(tmp_path, destination)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -478,7 +552,6 @@ def build_index(
             pass
         raise
 
-    st = destination.stat()
     _put_cached_index(str(destination.resolve()), _CachedIndex(st.st_mtime_ns, st.st_size, payload))
     return {
         "ok": True,
@@ -533,8 +606,7 @@ def search_index_with_total(
     cap = max(1, limit)
 
     records = cached.records
-    meta = cached.search_meta
-    postings = cached.token_postings
+    postings, meta = cached.search_tables()
 
     # Candidate selection is strictly independent of `limit` and evaluated per
     # subquery so `a|b` always returns the union of `a` and `b`.
